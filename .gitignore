@@ -1,0 +1,32 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Build / packaging
+/dist
+/release
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+
+# Logs & local dumps
+*.log
+logs/
+/screenshots/tmp/
+
+# Editors
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local machine overrides
+.env
+.env.*

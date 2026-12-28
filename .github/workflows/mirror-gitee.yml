@@ -1,0 +1,43 @@
+name: Mirror to Gitee
+
+# Keeps the Gitee mirror in sync with GitHub.
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   GITEE_TOKEN : a Gitee personal access token with "projects" scope
+#   GITEE_REPO  : e.g. "wzh1119/deskdock"
+# If the secrets are missing the job succeeds silently, so forks are not affected.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Push main & tags to Gitee
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ secrets.GITEE_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN}" ] || [ -z "${GITEE_REPO}" ]; then
+            echo "Gitee secrets are not configured; skipping mirror."
+            exit 0
+          fi
+          git remote add gitee "https://oauth2:${GITEE_TOKEN}@gitee.com/${GITEE_REPO}.git"
+          git push gitee HEAD:refs/heads/main --force
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            git push gitee "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" --force
+          fi
+          git push gitee "refs/tags/*:refs/tags/*" --force || true

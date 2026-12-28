@@ -1,0 +1,63 @@
+name: Bug report / 问题反馈
+description: Something does not work as expected. / 功能异常、崩溃或显示问题
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill in as much as you can.
+        感谢反馈！请尽量填写以下信息，方便快速定位问题。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened? / 现象
+      description: What did you do, what did you expect, and what happened instead?
+      placeholder: |
+        1. I hovered over the island...
+        2. Expected ... but got ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DeskDock version / 版本
+      placeholder: "v0.1.0 or commit hash"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version / 系统版本
+      placeholder: "Windows 11 23H2 (build 22631)"
+    validations:
+      required: true
+  - type: input
+    id: display
+    attributes:
+      label: Display setup / 显示器与缩放
+      placeholder: "1920x1080 @ 100%, single monitor"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / screenshots / 日志与截图
+      description: Drag screenshots or videos here. Terminal output is helpful too.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting / 提交前确认
+      options:
+        - label: I searched existing issues and this has not been reported yet. / 我已搜索现有 issue。
+          required: true
+        - label: I am using the latest release or main branch. / 我使用的是最新版本或 main 分支。
+          required: true

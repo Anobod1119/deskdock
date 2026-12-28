@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & ideas / 问题与想法
+    url: https://github.com/Anobod1119/deskdock/discussions
+    about: Ask questions, share your setup or suggest ideas before opening an issue.
+  - name: fly-island (Dynamic Island for Windows)
+    url: https://github.com/flyl1u/fly-island
+    about: Issues about the fly-island app itself belong in its own repository.

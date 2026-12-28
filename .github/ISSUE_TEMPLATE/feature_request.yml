@@ -1,0 +1,42 @@
+name: Feature request / 功能建议
+description: Suggest a macOS-style feature or an improvement. / 想要的新能力或改进
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve? / 想解决什么问题？
+      placeholder: "I often ... and it would help if ..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 建议的方案
+      description: How should it look and behave? Which macOS behaviour are you referencing?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / 相关模块
+      multiple: true
+      options:
+        - Dynamic Island / 灵动岛
+        - Launchpad / 启动台
+        - Stage Manager / 台前调度
+        - Glass effects / 玻璃特效
+        - fly-island integration / fly-island 联动
+        - Memory & performance / 内存与性能
+        - Docs / tooling / 文档与工程
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / 考虑过的替代方案
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting / 提交前确认
+      options:
+        - label: I searched existing issues and discussions. / 我已搜索现有 issue 和讨论。
+          required: true
