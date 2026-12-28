@@ -16,7 +16,7 @@ image = { version = "0.25", default-features = false }
 windows-future = { version = "0.3", features = ["std"] }
 log = "0.4"
 env_logger = "0.11"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",
     "Media_Control",
