@@ -11,15 +11,6 @@ macro_rules! icon_fn {
 }
 
 icon_fn!(search, "search.svg");
-icon_fn!(grid, "grid.svg");
 icon_fn!(sidebar, "sidebar.svg");
-icon_fn!(pin, "pin.svg");
-icon_fn!(music, "music.svg");
-icon_fn!(play, "play.svg");
-icon_fn!(pause, "pause.svg");
-icon_fn!(next, "next.svg");
-icon_fn!(prev, "prev.svg");
-icon_fn!(sparkles, "sparkles.svg");
 icon_fn!(close, "close.svg");
 icon_fn!(window, "window.svg");
-icon_fn!(chevron_down, "chevron-down.svg");

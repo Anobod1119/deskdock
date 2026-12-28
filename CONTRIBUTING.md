@@ -22,7 +22,7 @@
 - **系统**：Windows 11（x64）。DeskDock 目前只支持 Windows，其他平台的构建会被跳过。
 - **Rust**：1.101.0 或更新（见 `Cargo.toml` 中的 `rust-version`）。`rust-toolchain.toml` 已固定工具链，使用 rustup 时执行 `rustup show` 会自动安装。
 - **C++ 生成工具**：安装 Visual Studio Build Tools 2022，勾选「使用 C++ 的桌面开发」。GPUI 在 Windows 上使用 Direct3D 11 / Direct2D / DirectWrite 渲染，且部分依赖带 C/C++ 构建脚本。
-- **可选**：[fly-island](https://github.com/flyl1u/fly-island) 用于联动模式，不安装也不影响 DeskDock 运行。
+- **推荐**：[fly-island](https://github.com/flyl1u/fly-island) 作为被嵌入的灵动岛本体；不安装时启动台与台前调度仍可运行。
 
 ```powershell
 rustup show            # 自动安装 rust-toolchain.toml 中的 1.101.0
@@ -43,22 +43,21 @@ cargo build --release --locked
 
 手工验收清单（提交界面相关改动前请逐项确认）：
 
-- [ ] 小岛在屏幕顶部居中显示，悬停约 0.2 秒后展开，移出后收起；图钉可固定。
-- [ ] 点击「启动台」磁贴或按 `Ctrl+Alt+Space` 打开启动台，Esc 关闭，输入可过滤应用，Enter 打开选中项。
-- [ ] 台前调度侧栏列出已打开的窗口缩略图，单击卡片可将对应窗口置前，`Ctrl+Alt+S` 可开关侧栏。
-- [ ] 音乐播放时，灵动岛与媒体卡片显示曲目，播放/暂停、上一首、下一首可用（Windows SMTC）。
-- [ ] 若本机装有 fly-island：小岛自动停靠到 fly-island 左侧，卡片按钮可聚焦 fly-island。
-- [ ] 任务管理器或小岛上的「MB 内存」读数在 40 MB 以内（release 构建，见 [README](README.md#内存实测)）。
+- [ ] 本机装有 fly-island 时：DeskDock 启动后自动找到并嵌入 fly-island 窗口（`[DeskDockIslandHost]` 为宿主），点击岛可展开 / 收起，桌面其他区域点击穿透正常。
+- [ ] 按 `Ctrl+Alt+Space` 打开启动台，Esc 关闭，输入可过滤应用，方向键 / Enter 打开选中项。
+- [ ] 台前调度侧栏列出已打开的窗口缩略图，单击卡片可将对应窗口置前，`Ctrl+Alt+S` 可开关侧栏，`Ctrl+Alt+I` 可隐藏 / 显示宿主（岛）。
+- [ ] 向 `DeskDockIslandHost` 窗口发送 `WM_CLOSE` 可优雅退出：fly-island 被分离并继续作为独立顶层窗口运行。
+- [ ] 任务管理器「内存」列中 `deskdock.exe` 的读数空闲 / 打开启动台均在 40 MB 以内（release 构建，见 [README](README.md#内存实测)）。
 
 ## 代码约定
 
-- 所有 `unsafe` Win32 调用集中在 `src/win.rs`，其他模块只使用安全封装；如必须新增 `unsafe`，请在 PR 中说明原因。
-- 模块划分保持现状：`island.rs`（灵动岛）、`launchpad.rs`（启动台）、`stage.rs`（台前调度）、`state.rs`（共享状态与后台事件）、`media.rs`（SMTC 媒体会话）、`theme.rs`（设计令牌）、`icons.rs`（内联 SVG）。
-- 后台线程只通过 `async_channel` 向 GPUI 主线程发送 `BgEvent`，不要在后台线程直接访问 `Entity` 或窗口。
+- 所有 `unsafe` Win32 调用集中在 `src/win.rs` 与 `src/host.rs`（宿主线程必须直接操作 Win32），其他模块只使用安全封装；如必须新增 `unsafe`，请在 PR 中说明原因。
+- 模块划分保持现状：`host.rs`（Win32 灵动岛宿主 + guard 线程 + fly-island 嵌入/分离）、`launchpad.rs`（启动台）、`stage.rs`（台前调度）、`state.rs`（共享状态与后台事件）、`win.rs`（Win32 封装）、`theme.rs`（设计令牌）、`icons.rs`（内联 SVG）。
+- 后台线程只通过 `async_channel` 向 GPUI 主线程发送 `BgEvent`（宿主线程通过 `HostCmd` 通道接收嵌入/分离/显示隐藏/退出命令），不要在后台线程直接访问 `Entity` 或 GPUI 窗口。
 - 使用 `cargo fmt` 格式化；`clippy` 不允许出现警告。
-- 新的界面颜色、圆角、字号优先复用 `src/theme.rs` 中的 token，保证三种表面（小岛 / 启动台 / 台前调度）观感一致。
+- 新的界面颜色、圆角、字号优先复用 `src/theme.rs` 中的 token，保证启动台与台前调度观感一致。
 - 新增 SVG 图标放在 `assets/icons/<name>.svg`，在 `src/icons.rs` 注册，单色图标使用 `currentColor`。
-- 不引入 WebView / Electron 等重型运行时；新增依赖请说明对内存和包体的影响。
+- 不在 DeskDock 进程内引入 WebView / Electron 等重型运行时；新增依赖请说明对内存和包体的影响。灵动岛由独立进程 fly-island 提供，只做窗口宿主与协调。
 - 用户可见的文案以简体中文为主，必要处保持英文原词（如 Launchpad、Stage Manager）。
 
 ## 提交与分支约定

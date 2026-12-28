@@ -1,20 +1,19 @@
 //! DeskDock — a macOS-style desktop experience for Windows, built natively
 //! with Rust and GPUI (no WebView, no Electron).
 //!
-//! Features:
-//!  * Dynamic Island (top-center capsule with a glass dashboard)
-//!  * Launchpad (full-screen glass app launcher backed by the Start Menu)
-//!  * Stage Manager (left-edge sidebar with live window thumbnails)
-//!  * Glass effects via DWM/Acrylic + translucent layered surfaces
-//!  * fly-island companion handoff
+//! Modules:
+//!  * Island host: a transparent, click-through full-screen window that embeds
+//!    fly-island's native window as the Dynamic Island.
+//!  * Launchpad: full-screen glass app launcher backed by the Start Menu.
+//!  * Stage Manager: left-edge sidebar with live window thumbnails.
+//!  * Glass effects via DWM/Acrylic + translucent layered surfaces.
 
 #![cfg_attr(not(target_os = "windows"), allow(unused))]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod host;
 mod icons;
-mod island;
 mod launchpad;
-mod media;
 mod stage;
 mod state;
 mod theme;
@@ -32,10 +31,9 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use crate::island::IslandView;
 use crate::launchpad::LaunchpadView;
 use crate::stage::StageManagerView;
-use crate::state::{AppEntry, AppState, BgEvent, MediaCmd, StageSnapshot};
+use crate::state::{AppEntry, AppState, BgEvent, StageSnapshot};
 
 fn popup_options(
     bounds: Bounds<gpui::Pixels>,
@@ -147,16 +145,19 @@ fn main() {
     log::info!("DeskDock starting");
     application().run(|cx: &mut App| {
         let (bg_tx, bg_rx) = async_channel::unbounded::<BgEvent>();
-        let (media_tx, media_rx) = async_channel::unbounded::<MediaCmd>();
         let stage_active = Arc::new(AtomicBool::new(true));
 
+        // Native Win32 island host window (embeds fly-island); it reports
+        // WM_CLOSE back through `bg_tx` so DeskDock can quit gracefully.
+        host::spawn_host(bg_tx.clone());
         win::spawn_hotkey_thread(bg_tx.clone());
         spawn_apps_thread(bg_tx.clone());
         spawn_stage_thread(stage_active.clone(), bg_tx.clone());
-        media::spawn_media_thread(bg_tx.clone(), media_rx);
 
-        let state: Entity<AppState> =
-            cx.new(|_| AppState::new(stage_active.clone(), media_tx.clone()));
+        let state: Entity<AppState> = cx.new(|_| AppState::new(stage_active.clone()));
+        // Embed fly-island right away if it is already running; otherwise the
+        // 1.5 s Stage Manager poll embeds it as soon as its window appears.
+        state.update(cx, |s, cx| s.sync_fly_island(cx));
 
         // Foreground consumer for worker-thread events.
         {
@@ -165,23 +166,6 @@ fn main() {
                 while let Ok(event) = bg_rx.recv().await {
                     cx.update(|cx| {
                         state.update(cx, |state, cx| state.handle_event(event, cx));
-                    });
-                }
-            })
-            .detach();
-        }
-
-        // 1 Hz clock, battery and memory sampling.
-        {
-            let state = state.clone();
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    cx.update(|cx| {
-                        state.update(cx, |state, cx| {
-                            state.refresh_system();
-                            cx.notify();
-                        });
                     });
                 }
             })
@@ -231,13 +215,13 @@ fn main() {
         }
 
         // ---------------- Stage Manager sidebar ----------------
-        let stage_h = (logical_h - island::STAGE_TOP * 2.0).max(200.0);
+        let stage_h = (logical_h - state::STAGE_TOP * 2.0).max(200.0);
         let st_state = state.clone();
         let st_opening = cx.open_window(
             popup_options(
                 Bounds {
-                    origin: point(px(island::STAGE_LEFT), px(island::STAGE_TOP)),
-                    size: size(px(island::STAGE_WIDTH), px(stage_h)),
+                    origin: point(px(state::STAGE_LEFT), px(state::STAGE_TOP)),
+                    size: size(px(state::STAGE_WIDTH), px(stage_h)),
                 },
                 WindowBackgroundAppearance::Transparent,
                 false,
@@ -259,9 +243,9 @@ fn main() {
                             let h = win::raw_hwnd(hwnd);
                             win::place_stage_sidebar(
                                 h,
-                                island::STAGE_LEFT,
-                                island::STAGE_TOP,
-                                island::STAGE_WIDTH,
+                                state::STAGE_LEFT,
+                                state::STAGE_TOP,
+                                state::STAGE_WIDTH,
                                 stage_h,
                             );
                             win::show_window(h, false);
@@ -273,44 +257,17 @@ fn main() {
             .detach();
         }
 
-        // ---------------- Dynamic Island ----------------
-        let is_state = state.clone();
-        let island_bounds = Bounds {
-            origin: point(px((logical_w - island::COMPACT_W) / 2.0), px(island::TOP)),
-            size: size(px(island::COMPACT_W), px(island::COMPACT_H)),
-        };
-        let is_opening = cx.open_window(
-            popup_options(
-                island_bounds,
-                WindowBackgroundAppearance::Transparent,
-                true,
-                false,
-            ),
-            move |window, cx| {
-                let hwnd = win::hwnd_of(window).0 as isize;
-                cx.new(|cx| IslandView::new(is_state, hwnd, cx))
-            },
-        );
-        {
-            let state = state.clone();
-            cx.spawn(async move |cx| {
-                if let Ok(handle) = is_opening.await {
-                    cx.update(|cx| {
-                        let hwnd = handle
-                            .update(cx, |_, window, _| win::hwnd_of(window).0 as isize)
-                            .unwrap_or(0);
-                        state.update(cx, |s, cx| {
-                            s.island_window = Some(handle);
-                            s.island_hwnd = hwnd;
-                            // IslandView positions the window itself on its first
-                            // render (including docking beside fly-island).
-                            cx.notify();
-                        });
-                    });
-                }
-            })
-            .detach();
-        }
+        // The island host is a plain Win32 window owned by the `deskdock-host`
+        // thread (see host.rs): GPUI's DirectComposition windows hide child
+        // HWNDs, so fly-island cannot be embedded in a GPUI window.
+
+        // Release the embedded fly-island window before the host goes away, so
+        // fly-island keeps running independently after DeskDock quits.
+        cx.on_app_quit(|_| {
+            host::shutdown();
+            async {}
+        })
+        .detach();
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

@@ -5,13 +5,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use async_channel::Sender;
 use gpui::{Context, RenderImage, WindowHandle};
 
-use crate::island::IslandView;
+use crate::host;
 use crate::launchpad::LaunchpadView;
 use crate::stage::StageManagerView;
 use crate::win::{self, OpenWindow};
+
+/// Stage Manager strip geometry (logical pixels on the primary screen).
+pub const STAGE_LEFT: f32 = 10.0;
+pub const STAGE_TOP: f32 = 10.0;
+pub const STAGE_WIDTH: f32 = 184.0;
 
 #[derive(Clone)]
 pub struct AppEntry {
@@ -19,22 +23,6 @@ pub struct AppEntry {
     pub shortcut: PathBuf,
     pub exe_name: String,
     pub icon: Option<Arc<RenderImage>>,
-}
-
-#[derive(Clone, Default)]
-pub struct MediaInfo {
-    pub title: String,
-    pub artist: String,
-    pub playing: bool,
-    pub has_session: bool,
-    pub app: String,
-}
-
-#[derive(Clone, Copy)]
-pub enum MediaCmd {
-    PlayPause,
-    Next,
-    Prev,
 }
 
 pub struct StageSnapshot {
@@ -52,57 +40,48 @@ pub enum BgEvent {
         image: Arc<RenderImage>,
     },
     Stage(StageSnapshot),
-    Media(MediaInfo),
     Hotkey(i32),
+    /// The host window received WM_CLOSE: quit DeskDock gracefully.
+    QuitRequested,
 }
 
 pub struct AppState {
-    // system
-    pub clock: win::TimeInfo,
-    pub battery: win::BatteryInfo,
-    pub memory_mb: f32,
-    // island
-    pub island_visible: bool,
-    pub island_hwnd: isize,
-    pub island_window: Option<WindowHandle<IslandView>>,
-    // launchpad
+    // Host window (owned by the Win32 host thread) that embeds fly-island.
+    pub host_visible: bool,
+    // fly-island (the island itself).
+    pub fly_installed: bool,
+    pub fly_running: bool,
+    pub fly_hwnd: Option<isize>,
+    pub fly_embedded: bool,
+    // Launchpad
     pub launchpad_open: bool,
     pub launchpad_hwnd: isize,
     pub launchpad_window: Option<WindowHandle<LaunchpadView>>,
     pub apps: Vec<AppEntry>,
     pub apps_loaded: bool,
     pub selection: usize,
-    // stage manager
+    // Stage Manager
     pub stage_active: Arc<AtomicBool>,
     pub stage_on: bool,
     pub stage_hwnd: isize,
     pub stage_window: Option<WindowHandle<StageManagerView>>,
     pub windows: Vec<OpenWindow>,
     pub active_exe: Option<String>,
-    /// Stage picked manually from the sidebar (some windows, e.g. fly-island,
-    /// cannot become the OS foreground window, so we keep the choice ourselves).
+    /// Stage picked manually from the sidebar (some windows cannot become the OS
+    /// foreground window, so we keep the choice ourselves).
     pub active_override: Option<String>,
     pub last_foreground_hwnd: isize,
     pub previews: HashMap<isize, Arc<RenderImage>>,
-    // media
-    pub media: MediaInfo,
-    pub media_tx: Sender<MediaCmd>,
-    // fly-island companion
-    pub fly_installed: bool,
-    pub fly_running: bool,
-    pub fly_hwnd: Option<isize>,
-    pub fly_note: Option<String>,
 }
 
 impl AppState {
-    pub fn new(stage_active: Arc<AtomicBool>, media_tx: Sender<MediaCmd>) -> Self {
+    pub fn new(stage_active: Arc<AtomicBool>) -> Self {
         let mut s = Self {
-            clock: win::local_time(),
-            battery: win::battery_info(),
-            memory_mb: 0.0,
-            island_visible: true,
-            island_hwnd: 0,
-            island_window: None,
+            host_visible: true,
+            fly_installed: false,
+            fly_running: false,
+            fly_hwnd: None,
+            fly_embedded: false,
             launchpad_open: false,
             launchpad_hwnd: 0,
             launchpad_window: None,
@@ -118,46 +97,42 @@ impl AppState {
             active_override: None,
             last_foreground_hwnd: 0,
             previews: HashMap::new(),
-            media: MediaInfo::default(),
-            media_tx,
-            fly_installed: false,
-            fly_running: false,
-            fly_hwnd: None,
-            fly_note: None,
         };
-        s.refresh_system();
-        s.refresh_fly_island();
+        s.fly_installed = win::find_fly_island_exe().is_some();
+        s.fly_hwnd = win::find_fly_island_window();
+        s.fly_running = s.fly_hwnd.is_some();
+        // The island is fly-island now: if it is installed but not running yet,
+        // start it (clearing a stale window-less instance first) so the host
+        // window has something to embed.
+        if s.fly_installed && !s.fly_running {
+            log::info!("starting fly-island");
+            win::restart_fly_island();
+        }
         s
     }
 
-    pub fn refresh_system(&mut self) {
-        self.clock = win::local_time();
-        self.battery = win::battery_info();
-        // Task Manager's "Memory" column (private working set); fall back to the
-        // total working set if performance counters are unavailable.
-        self.memory_mb = win::own_private_ws_mb().unwrap_or_else(win::own_memory_mb);
-    }
-
-    pub fn refresh_fly_island(&mut self) {
-        self.fly_hwnd = win::find_fly_island_window();
-        self.fly_running = self.fly_hwnd.is_some();
-        if !self.fly_installed {
-            self.fly_installed = win::find_fly_island_exe().is_some();
+    /// Reconciles the embedded fly-island child window with the host window.
+    /// Cheap enough to be called from the 1.5 s Stage Manager poll: the host
+    /// thread de-duplicates when the same child is already hosted.
+    pub fn sync_fly_island(&mut self, cx: &mut Context<Self>) {
+        let fly = win::find_fly_island_window();
+        let changed = fly != self.fly_hwnd;
+        if changed {
+            self.fly_hwnd = fly;
+            self.fly_running = fly.is_some();
+            if fly.is_none() && self.fly_embedded {
+                // fly-island exited or its window was destroyed: drop the stale child.
+                host::detach_fly();
+                self.fly_embedded = false;
+            }
+            cx.notify();
         }
-        log::debug!(
-            "fly-island window {:?} installed={}",
-            self.fly_hwnd,
-            self.fly_installed
-        );
-    }
-
-    /// Marks a Stage Manager group as the chosen stage (called on card click).
-    pub fn select_stage(&mut self, exe_path: String, hwnd: isize, cx: &mut Context<Self>) {
-        self.active_override = Some(exe_path);
-        for w in self.windows.iter_mut() {
-            w.active = w.hwnd == hwnd;
+        if let Some(fly_hwnd) = self.fly_hwnd
+            && (!self.fly_embedded || changed)
+        {
+            host::embed_fly(fly_hwnd);
+            self.fly_embedded = true;
         }
-        cx.notify();
     }
 
     pub fn handle_event(&mut self, event: BgEvent, cx: &mut Context<Self>) {
@@ -201,21 +176,11 @@ impl AppState {
                         self.active_override = None;
                     }
                 }
-                // Detect fly-island appearing / disappearing.
-                let fly_hwnd = win::find_fly_island_window();
-                if fly_hwnd != self.fly_hwnd {
-                    self.fly_hwnd = fly_hwnd;
-                    self.fly_running = fly_hwnd.is_some();
-                }
+                self.sync_fly_island(cx);
                 cx.notify();
             }
-            BgEvent::Media(info) => {
-                if info.has_session || self.media.has_session {
-                    self.media = info;
-                    cx.notify();
-                }
-            }
             BgEvent::Hotkey(id) => self.handle_hotkey(id, cx),
+            BgEvent::QuitRequested => cx.quit(),
         }
     }
 
@@ -223,22 +188,24 @@ impl AppState {
         match id {
             win::HOTKEY_LAUNCHPAD => self.toggle_launchpad(cx),
             win::HOTKEY_STAGE_MANAGER => self.toggle_stage_manager(cx),
-            win::HOTKEY_TOGGLE_ISLAND => self.toggle_island(cx),
+            win::HOTKEY_TOGGLE_ISLAND => self.toggle_host(cx),
             _ => {}
         }
     }
 
-    pub fn toggle_island(&mut self, cx: &mut Context<Self>) {
-        if self.island_hwnd == 0 {
-            return;
+    /// Marks a Stage Manager group as the chosen stage (called on card click).
+    pub fn select_stage(&mut self, exe_path: String, hwnd: isize, cx: &mut Context<Self>) {
+        self.active_override = Some(exe_path);
+        for w in self.windows.iter_mut() {
+            w.active = w.hwnd == hwnd;
         }
-        self.island_visible = !self.island_visible;
-        let hwnd = win::HWND(self.island_hwnd as *mut std::ffi::c_void);
-        if self.island_visible {
-            win::show_window(hwnd, false);
-        } else {
-            win::hide_window(hwnd);
-        }
+        cx.notify();
+    }
+
+    /// Hides / shows the host window (and with it the embedded fly-island).
+    pub fn toggle_host(&mut self, cx: &mut Context<Self>) {
+        self.host_visible = !self.host_visible;
+        host::set_host_visible(self.host_visible);
         cx.notify();
     }
 
@@ -257,7 +224,7 @@ impl AppState {
         if self.launchpad_hwnd == 0 {
             return;
         }
-        let hwnd = win::HWND(self.launchpad_hwnd as *mut std::ffi::c_void);
+        let hwnd = win::raw_hwnd(self.launchpad_hwnd);
         win::disable_ime(hwnd);
         win::fill_primary_screen(hwnd);
         win::show_window(hwnd, true);
@@ -286,7 +253,7 @@ impl AppState {
         log::debug!("close launchpad");
         self.launchpad_open = false;
         if self.launchpad_hwnd != 0 {
-            win::hide_window(win::HWND(self.launchpad_hwnd as *mut std::ffi::c_void));
+            win::hide_window(win::raw_hwnd(self.launchpad_hwnd));
         }
         if let Some(handle) = self.launchpad_window {
             let _ = handle.update(cx, |view, window, cx| view.on_close(window, cx));
@@ -300,7 +267,7 @@ impl AppState {
         }
         self.stage_on = !self.stage_on;
         self.stage_active.store(self.stage_on, Ordering::Relaxed);
-        let hwnd = win::HWND(self.stage_hwnd as *mut std::ffi::c_void);
+        let hwnd = win::raw_hwnd(self.stage_hwnd);
         if self.stage_on {
             win::show_window(hwnd, false);
             if let Some(handle) = self.stage_window {
@@ -321,34 +288,6 @@ impl AppState {
 
     pub fn filtered_apps(&self, query: &str) -> Vec<usize> {
         filter_apps(&self.apps, query)
-    }
-
-    pub fn media_toggle(&mut self) {
-        let _ = self.media_tx.send_blocking(MediaCmd::PlayPause);
-    }
-
-    pub fn media_next(&mut self) {
-        let _ = self.media_tx.send_blocking(MediaCmd::Next);
-    }
-
-    pub fn media_prev(&mut self) {
-        let _ = self.media_tx.send_blocking(MediaCmd::Prev);
-    }
-
-    /// Launch fly-island if installed, otherwise open its release page.
-    pub fn open_or_launch_fly_island(&mut self, cx: &mut Context<Self>) {
-        if let Some(exe) = win::find_fly_island_exe() {
-            self.fly_installed = true;
-            if win::launch_exe(&exe) {
-                self.fly_note = Some("正在启动 fly-island…".into());
-            }
-        } else {
-            win::shell_open(std::path::Path::new(
-                "https://github.com/flyl1u/fly-island/releases/latest",
-            ));
-            self.fly_note = Some("已打开 fly-island 下载页，安装后回来点「连接」".into());
-        }
-        cx.notify();
     }
 }
 

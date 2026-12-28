@@ -1,44 +1,62 @@
 # Architecture · 架构说明
 
-DeskDock 是一个单进程、原生的 Windows 桌面应用：没有 WebView、没有 Electron、没有前端构建链。
-一个 `deskdock.exe` 进程同时承载三个无边框置顶窗口：灵动岛、启动台、台前调度侧栏，全部由 GPUI（Zed 的 GPU UI 框架）渲染到 DirectComposition。
+DeskDock 是一个单进程、原生的 Windows 桌面增强工具：自带的 UI 由 GPUI（Zed 的 GPU UI 框架）渲染；顶部的「灵动岛」不再由 DeskDock 自己绘制，而是把 **fly-island 的原生窗口嵌入**进一个透明的 Win32 宿主窗口。桌面上的「岛」就是 fly-island 本身。
 
 ## 进程与窗口
 
 ```
-┌──────────────────────────── deskdock.exe (一个进程) ────────────────────────────┐
-│  GPUI main thread                                                              │
-│   ├─ IslandView      WindowKind::PopUp · Transparent · 顶部居中 (320×40 ↔ 440×560) │
-│   ├─ LaunchpadView   WindowKind::PopUp · Blurred    · 全屏，默认隐藏               │
-│   └─ StageManagerView WindowKind::PopUp · Transparent · 左侧贴边 184×(屏高-20)     │
-│                                                                                │
-│  background threads (std::thread)                                              │
-│   ├─ deskdock-hotkeys  RegisterHotKey + GetMessageW → BgEvent::Hotkey           │
-│   ├─ deskdock-apps     Start Menu *.lnk 扫描 + SHGetImageList(JUMBO) 图标提取     │
-│   ├─ deskdock-stage    EnumWindows 快照 + PrintWindow 缩略图（仅侧栏开启时）        │
-│   └─ deskdock-media    Windows SMTC 媒体会话轮询与播放控制                         │
-└────────────────────────────────────────────────────────────────────────────────┘
-          │ async_channel (BgEvent)                      ▲ async_channel (MediaCmd)
-          ▼                                              │
-   Entity<AppState>  ── observe ──▶  三个 View 重新渲染
+deskdock.exe (一个进程)
+├─ GPUI 主线程
+│   ├─ LaunchpadView      WindowKind::PopUp · Blurred    · 全屏，默认隐藏
+│   ├─ StageManagerView   WindowKind::PopUp · Transparent · 左侧贴边 184×(屏高-20)
+│   └─ 事件消费 / 动画 / 状态：Entity<AppState>
+│
+├─ deskdock-host 线程（纯 Win32，无 GPUI 表面）
+│   └─ DeskDockIslandHost 窗口，位置 (0,0)，大小 屏宽 × (屏高-100)，透明 + 点击穿透
+│        └─ fly-island.exe 的主窗口（WS_CHILD 子窗口，由 guard 线程保持宿主关系）
+│
+├─ deskdock-host-guard 线程
+│   └─ 每 4 ms 检查并恢复子窗口的 WS_CHILD 样式与父子关系
+│
+├─ deskdock-poser 线程        窗口定位 / 显示隐藏 / 输入法处理 / 台前调度切换
+├─ deskdock-hotkeys 线程      Ctrl+Alt+Space / S / I
+├─ deskdock-apps 线程         开始菜单扫描 + PrivateExtractIconsW 图标提取
+└─ deskdock-stage 线程        EnumWindows 快照 + PrintWindow 缩略图（仅侧栏可见时）
+             │  async_channel (BgEvent)
+             ▼
+      Entity<AppState>  ── observe ──▶  LaunchpadView / StageManagerView
 ```
 
-- `WindowKind::PopUp` 在 GPUI 的 Windows 后端上等价于 `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`：不出现在任务栏与 Alt+Tab，并且始终置顶。所有窗口都关闭了标题栏与缩放。
-- 窗口的实际屏幕位置/尺寸由 `src/win.rs` 里的 `SetWindowPos` 精确控制（按 DPI 换算）：小岛顶部居中、侧栏贴左、启动台铺满主屏。窗口尺寸变化直接触发 GPUI 的重排与重绘。
+- 所有 GPUI 窗口都是 `WindowKind::PopUp`（`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，带 `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition）：不进任务栏与 Alt+Tab，始终置顶。
+- 窗口的实际屏幕位置/尺寸由 `src/win.rs` 里的 `SetWindowPos` 经 poser 线程精确控制（按 DPI 换算）。
+
+## 为什么灵动岛改用 fly-island 内嵌
+
+fly-island 是一个功能完整的 Tauri 2 + React 灵动岛。与其在 DeskDock 里重写一个弱化版，不如直接把它的主窗口嵌进来：
+
+1. **透明宿主窗口**：`deskdock-host` 线程创建一个普通 Win32 弹出窗口，位于 `(0, 0)`、大小 `屏宽 × (屏高−100)`。用 `DwmEnableBlurBehindWindow` 把整个客户区设为模糊/透明区域（与 tao 给 `transparent: true` 窗口使用的技术相同），窗口自身不绘制任何背景，因此桌面与普通窗口完全透出；`WM_NCHITTEST` 在非岛区域返回 `HTTRANSPARENT` 实现点击穿透。
+2. **不移动子窗口的 SetParent**：宿主客户区原点正好是屏幕原点 `(0, 0)`，所以 `SetParent(fly, host)` 后 fly-island 的窗口坐标（例如它自己算出的顶部居中舞台 `(410, 0)`）仍然完全正确。fly-island 的 `apply_stage_geometry`、缩放、动画、悬停/点击逻辑都不需要改。
+3. **样式冲突与 guard**：fly-island（tao）在每次切换鼠标穿透、焦点或展开状态时会把 `GWL_STYLE` 重写回顶层窗口样式（`WS_POPUP`/标题栏等），Windows 随之可能把子窗口踢出宿主。`deskdock-host-guard` 线程每 4 ms 检查一次：只要发现 `WS_CHILD` 丢失、`WS_POPUP` 出现或父窗口不再是宿主，就立刻 `SetParent` 回来、写回子窗口样式并发 `SWP_FRAMECHANGED`。实测点击展开、切换鼠标进出后仍能保持内嵌。
+4. **鼠标路由**：`WM_NCHITTEST` 里，如果光标落在子窗口矩形内且子窗口当前没有 `WS_EX_TRANSPARENT`（fly-island 自己维护这个标志：光标不在岛的形状内时设为透明），就交给 `DefWindowProcW` 让系统把鼠标消息送进子窗口层级；否则返回 `HTTRANSPARENT` 穿透到桌面、台前调度或启动台。`WS_EX_NOACTIVATE` 不能加在宿主上，否则点岛屿时 WebView2 拿不到焦点；取而代之的是把宿主高度设为 `屏高 − 100`——一个「盖满整块屏幕」的前台窗口会被 fly-island 的 game/fullscreen 检测误判为全屏游戏而立刻收起岛屿。
+5. **启动 / 退出**：启动时如果检测到 fly-island 已安装但未运行，会先 `taskkill` 掉可能失去窗口的残留实例再重新启动 fly-island，窗口出现后 1.5 秒内自动嵌入。正常退出（宿主窗口收到 `WM_CLOSE`，例如 `taskkill /IM deskdocks.exe` 不带 `/F`，或以后托盘退出）会通过 `BgEvent::QuitRequested` 走 GPUI 的 `App::quit` → `on_app_quit` → `host::shutdown()`：先把 fly-island 窗口 `SetParent(NULL)`、恢复原样式并放回顶部居中，再销毁宿主窗口，因此 **fly-island 会继续独立运行**。
+6. **已知边界**：如果 DeskDock 被强制结束（`taskkill /F`、任务管理器结束进程），作为子窗口的 fly-island 主窗口会随宿主销毁；fly-island 进程仍在但没有主窗口，下次启动 DeskDock 会自动清掉残留实例并重启它。
+
+### GPUI 窗口为什么不能当宿主
+
+GPUI 的 Windows 后端使用 `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition 交换链。这类窗口没有重定向表面，子 HWND 会被交换链盖住而不可见（已实测）。因此宿主窗口必须是普通 Win32 窗口，单独一个线程运行消息循环；GPUI 仍负责启动台与台前调度。
 
 ## 模块
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/main.rs` | 入口：创建通道、启动后台线程、打开三个窗口、事件循环 |
-| `src/state.rs` | `AppState`：时钟/电池/内存读数、应用列表、窗口快照与缩略图、媒体信息、fly-island 状态；处理 `BgEvent` |
-| `src/island.rs` | 灵动岛视图。悬停意图延迟 → 逐帧动画改变窗口尺寸（16 ms 一步，锚点顶部居中），紧凑胶囊与展开仪表盘两套布局 |
-| `src/launchpad.rs` | 启动台视图。搜索过滤、方向键/回车/Esc、7 列应用网格、真实 shell 图标或渐变占位图标 |
-| `src/stage.rs` | 台前调度视图。按进程路径把窗口分组，当前前台应用作为「当前舞台」，其余作为卡片；点击置前，右上角 × 关闭 |
-| `src/media.rs` | SMTC（`GlobalSystemMediaTransportControlsSessionManager`）封装，WinRT 异步操作在专用线程阻塞读取 |
-| `src/win.rs` | **全部 `unsafe` Win32 代码**：窗口放置、窗口枚举/预览、图标提取、快捷方式解析、ShellExecute、全局热键、系统信息、fly-island 发现 |
-| `src/theme.rs` | 颜色、渐变、文案工具等设计令牌 |
-| `src/icons.rs` + `assets/icons/*.svg` | 内联 SVG 图标（编译期 `include_bytes!`） |
+| `src/main.rs` | 入口：通道、后台线程、宿主线程、两个 GPUI 窗口、退出钩子 |
+| `src/host.rs` | 纯 Win32 灵动岛宿主线程 + guard 线程：创建透明点击穿透窗口、嵌入/分离 fly-island、处理 `WM_CLOSE`、维护启用状态 |
+| `src/state.rs` | `AppState` 与 `BgEvent`（应用、图标、台前调度快照、热键、退出请求）；同步 fly-island 嵌入状态 |
+| `src/launchpad.rs` | 启动台视图：搜索、方向键/回车/Esc、7 列应用网格 |
+| `src/stage.rs` | 台前调度视图：按进程分组、当前舞台、缩略图、单击置前、`×` 关闭 |
+| `src/win.rs` | 全部 `unsafe` Win32 封装：热键、poser 线程定位/显示、窗口枚举与缩略图、图标提取、快捷方式解析、fly-island 发现与重启 |
+| `src/theme.rs` | 颜色、渐变等设计令牌 |
+| `src/icons.rs` + `assets/icons/*.svg` | 4 个内联 SVG 图标（search / sidebar / close / window） |
 
 ## 后台事件（`BgEvent`）
 
@@ -47,8 +65,8 @@ enum BgEvent {
     Apps(Vec<AppEntry>),                       // 扫描结果（先到，让网格立即可用）
     Icon { index: usize, image: Arc<RenderImage> }, // 图标逐个到达
     Stage(StageSnapshot),                      // 窗口列表 + 前台 exe + 缩略图
-    Media(MediaInfo),                          // 曲目/歌手/播放状态（仅变化时发送）
     Hotkey(i32),                               // 全局热键 id
+    QuitRequested,                             // 宿主窗口收到 WM_CLOSE → 优雅退出
 }
 ```
 
@@ -56,64 +74,38 @@ GPUI 主线程通过一个 `cx.spawn` 循环读取 `bg_rx` 并调用 `AppState::
 
 ## 关键实现细节
 
-### 灵动岛动画
-
-窗口本身要跟着内容变尺寸（否则透明区域会挡住桌面点击），所以动画循环直接在 GPUI 前台任务里逐步修改 `progress`，每步用三次缓出曲线把 `(320×40) → (440×560)` 的插值尺寸通过 `SetWindowPos` 写到窗口上，同时 `cx.notify()` 重绘内容。`progress` 跨过 0.5 时在紧凑/展开两套内容之间切换。
-
-交互状态机：
-
-- 悬停胶囊 `170 ms` → 自动展开（不固定）。
-- 鼠标离开展开面板 `420 ms` → 收起（除非被图钉固定）。
-- 图钉或折叠按钮在展开面板的右上角。
-
 ### 启动台图标
 
-1. 用 `IShellLinkW::Load` + `GetPath` / `GetIconLocation` 解析 `.lnk` 的目标可执行文件、图标位置与图标索引（`%VAR%` 会被展开）；
-2. `PrivateExtractIconsW(icon_path, index, 64, 64, …)` 直接按需要的尺寸取出 64 px `HICON`，`DrawIconEx` 画进 64×64 的 32 位顶向下 DIB；
-3. 转换为 BGRA 后直接构造 `RenderImage`（不经过 PNG 编解码），以 `Arc` 共享给 GPUI；
-4. 取不到图标位置或直接提取失败时，退回 `SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)` 的经典 32 px 图标；再失败则由界面用渐变占位块。
+1. `IShellLinkW::Load` + `GetPath` / `GetIconLocation` 解析 `.lnk` 的目标可执行文件、图标位置与索引（`%VAR%` 会被展开）；
+2. `PrivateExtractIconsW(icon_path, index, 56, 56, …)` 取出 56 px `HICON`，`DrawIconEx` 画进 56×56 的 32 位顶向下 DIB，转成 BGRA 后直接构造 `RenderImage`；
+3. 失败时退回 `SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)` 的经典小图标；再失败则显示渐变占位块。
 
-> 不要用 `SHGetImageList(SHIL_JUMBO)`：系统 JUMBO 图像列表在第一次取图标后会在**本进程**缓存 256×256 位图（约 256 KB/个）。183 个应用会因此长期多占约 42 MB 内存。`PrivateExtractIconsW` 取出的 `HICON` 由我们 `DestroyIcon`，不会留下系统级缓存。
+> 不要用 `SHGetImageList(SHIL_JUMBO)`：系统 JUMBO 图像列表在第一次取图标后会在**本进程**缓存 256×256 位图（约 256 KB/个），183 个应用会长期多占约 42 MB。
 
 图标在后台线程逐个发送，启动台不必等全部图标就绪。
 
 ### 台前调度缩略图
 
 - 每 `1.5 s` 用 `EnumWindows` 快照窗口（过滤不可见、DWM cloaked、工具窗口、开始菜单/搜索等 shell 表面、自己的窗口）。
-- 对最多 10 个未最小化窗口调用 `PrintWindow(PW_RENDERFULLCONTENT)`，按 `DWMWA_EXTENDED_FRAME_BOUNDS` 裁掉 DWM 不可见边框，三角滤波缩到 `336×210` 以内。
+- 对最多 10 个未最小化窗口调用 `PrintWindow(PW_RENDERFULLCONTENT)`，按 `DWMWA_EXTENDED_FRAME_BOUNDS` 裁掉 DWM 不可见边框，三角滤波缩到 `336×210` 以内；近全黑的失败抓取会被丢弃。
 - 侧栏关闭时 `stage_active` 原子标志为 false，线程跳过抓取，仅更新窗口列表。
-
-> `PrintWindow` 对少数受保护/硬件加速窗口可能返回空白，此时界面回退到应用渐变占位卡片。若目标窗口无响应，抓取线程可能等待，但不影响 GPUI 主线程。
 
 ### 玻璃与材质
 
-- 启动台窗口使用 `WindowBackgroundAppearance::Blurred`：GPUI 的 Windows 后端调用 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`，再由 DirectComposition 的透明表面叠加半透明染色层。
-- 小岛与侧栏使用 `Transparent` + 深色渐变、白色描边、彩色光晕叠加层，所有卡片为圆角裁切。
-- 所有覆盖层窗口没有系统边框和系统阴影，阴影由内容层的描边/渐变模拟。
+- 启动台窗口使用 `WindowBackgroundAppearance::Blurred`（`SetWindowCompositionAttribute` 亚克力模糊）+ DirectComposition 透明表面叠加半透明染色层。
+- 台前调度侧栏使用 `Transparent` + 深色渐变、白色细描边与低透明度色晕。
+- 灵动岛的材质由 fly-island 自己绘制（液态玻璃等），DeskDock 只提供透明宿主。
 
-### fly-island 联动
+### fly-island 发现
 
-fly-island 是 Tauri 2 + React + WebView2 应用（GPL-3.0），不是可链接的库；它会在运行时自行移动/缩放自己的窗口以贴合它的岛形布局，并且内存主要来自 WebView2 的多进程。因此 DeskDock **不**把 fly-island 的 HWND 强行 `SetParent` 进小岛面板（那会与它的定位逻辑冲突并把内存预算推高）。联动方式是：
-
-1. 通过 `EnumWindows` 查找可见的 `fly-island.exe` 顶层窗口，判断是否运行；
-2. 在常见安装位置或 `DESKDOCK_FLY_ISLAND` 环境变量中查找可执行文件；
-3. 小岛展开卡片里提供「启动 / 下载 / 聚焦」按钮；
-4. fly-island 运行时，DeskDock 自动把紧凑胶囊停靠到 fly-island 窗口左侧（`place_island(…, beside)`），两者不重叠；此时展开面板仍可正常使用，并在需要时置于最前。
+`find_fly_island_window` 在顶层窗口里筛选 `fly-island.exe` 且位置靠上、宽高足够（≥600×200）的舞台窗口，忽略 tao 的 16×16 辅助窗口；已嵌入的子窗口由 `host::hosted_fly` 直接返回。
 
 ## 内存预算
 
 | 组成部分 | 说明 |
 | --- | --- |
-| deskdock.exe 私有工作集 | 任务管理器「内存」列的口径；空闲约 27.2 MB、展开灵动岛约 35.7 MB、打开启动台约 36.1–37.1 MB（均 < 40 MB） |
-| deskdock.exe 总工作集 | 私有页 + 可共享页（D3D11 / DirectComposition / GPU 用户态驱动 / DirectWrite 字体缓存等），约 84–95 MB；共享页同时被其他进程使用，不计入任务管理器内存列 |
-| WebView2 / fly-island | 仅在用户自行安装并启动 fly-island 时存在，属于独立进程，不计入 DeskDock |
+| deskdock.exe 私有工作集 | 任务管理器「内存」列的口径；空闲约 26.8 MB、打开启动台约 35.2–37.7 MB、使用后约 37 MB |
+| deskdock.exe 总工作集 | 私有页 + 可共享页（D3D11 / DirectComposition / GPU 用户态驱动 / DirectWrite 字体缓存等），约 80–91 MB |
+| fly-island.exe / WebView2 | 灵动岛本体，独立进程（约 100 MB 级别），不计入 DeskDock 的 <40 MB 指标 |
 
-设计上控制内存的手段：
-
-- 不嵌入浏览器内核、不打包字体；
-- 图标按 64 px 用 `PrivateExtractIconsW` 直接提取成 BGRA 原始数据（约 16 KB/个），不触发系统 JUMBO 图标列表的 256 KB/个进程内缓存；
-- 缩略图 ≤ 336×210，随窗口关闭自动清理；侧栏隐藏时停止抓图；
-- 展开/收起动画只在过渡期间以 16 ms 步进请求帧，静止时只有 1 Hz 的时钟/内存刷新与 1.5 s 一次的窗口快照；
-- 进程内「MB 内存」读数通过一次 `NtQuerySystemInformation(SystemProcessInformation)` 调用读取自身进程的 `WorkingSetPrivateSize`（即私有工作集；失败时退回 `GetProcessMemoryInfo` 的总工作集）。不引入 PDH，因为实测 PDH 运行时本身会让进程多占约 8 MB。
-
-具体实测数据与说明见 README「内存实测」一节。
+控制内存的手段：灵动岛不再由 GPUI 渲染（少一个 GPUI 窗口与视图）、删除了 SMTC 媒体轮询线程、不嵌入浏览器内核、不打包字体、图标 56 px 直接提取（约 12 KB/个，无系统 JUMBO 缓存）、缩略图 ≤ 336×210 且随窗口关闭清理、宿主为纯 Win32 窗口（无额外交换链）。具体实测见 README「内存实测」。

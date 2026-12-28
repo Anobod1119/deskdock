@@ -10,7 +10,7 @@ use gpui::{RenderImage, Window};
 use image::{Frame, ImageBuffer, Rgba, RgbaImage};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub use windows::Win32::Foundation::HWND;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, RECT, SYSTEMTIME};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -24,9 +24,6 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
     STGM_READ,
 };
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -125,40 +122,19 @@ pub fn primary_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
-/// Visible frame rectangle of a top-level window (physical pixels).
-pub fn window_rect(raw: isize) -> Option<(i32, i32, i32, i32)> {
-    let hwnd = raw_hwnd(raw);
-    if !is_valid(hwnd) {
-        return None;
-    }
-    let mut rc = RECT::default();
-    unsafe {
-        GetWindowRect(hwnd, &mut rc).ok()?;
-    }
-    Some((rc.left, rc.top, rc.right, rc.bottom))
-}
-
 // ---------------------------------------------------------------------------
 // Window poser
 //
 // Win32 calls such as SetWindowPos/ShowWindow send messages synchronously to
 // the target window. If we made them from inside a GPUI update, GPUI's window
-// procedure would re-enter the App while it is mutably borrowed (RefCell
-// panic / logged error). All window placement and visibility changes are
-// therefore funnelled through a dedicated worker thread which calls Win32 on
-// our behalf; GPUI's main thread processes the resulting messages between
-// updates. Commands are executed in FIFO order.
+// procedure would re-enter the App while it is mutably borrowed. All window
+// placement, visibility changes and fly-island embedding are therefore
+// funnelled through a dedicated worker thread which calls Win32 on our behalf;
+// GPUI's main thread processes the resulting messages between updates. Commands
+// are executed in FIFO order.
 // ---------------------------------------------------------------------------
 
 pub enum PoserCmd {
-    PlaceIsland {
-        hwnd: isize,
-        width: f32,
-        height: f32,
-        top: f32,
-        beside: Option<(i32, i32, i32, i32)>,
-        reserve_left: Option<f32>,
-    },
     PlaceStage {
         hwnd: isize,
         left: f32,
@@ -211,14 +187,6 @@ fn post(cmd: PoserCmd) {
 
 unsafe fn exec_poser(cmd: PoserCmd) {
     match cmd {
-        PoserCmd::PlaceIsland {
-            hwnd,
-            width,
-            height,
-            top,
-            beside,
-            reserve_left,
-        } => unsafe { do_place_island(hwnd, width, height, top, beside, reserve_left) },
         PoserCmd::PlaceStage {
             hwnd,
             left,
@@ -233,74 +201,6 @@ unsafe fn exec_poser(cmd: PoserCmd) {
         PoserCmd::DisableIme { hwnd } => unsafe {
             let _ = ImmAssociateContext(raw_hwnd(hwnd), HIMC(std::ptr::null_mut()));
         },
-    }
-}
-
-/// Detaches the IME from a window so the launcher receives raw key events.
-pub fn disable_ime(hwnd: HWND) {
-    post(PoserCmd::DisableIme {
-        hwnd: hwnd.0 as isize,
-    });
-}
-
-unsafe fn do_place_island(
-    hwnd_raw: isize,
-    width: f32,
-    height: f32,
-    top: f32,
-    beside: Option<(i32, i32, i32, i32)>,
-    reserve_left: Option<f32>,
-) {
-    let hwnd = raw_hwnd(hwnd_raw);
-    if !is_valid(hwnd) {
-        return;
-    }
-    let scale = dpi_scale(hwnd);
-    let (sw, _sh) = primary_size();
-    let w = (width * scale).round() as i32;
-    let h = (height * scale).round() as i32;
-    let y = (top * scale).round() as i32;
-    let default_x = (sw - w) / 2;
-    let mut x = default_x;
-    let margin = (8.0 * scale).round() as i32;
-    let reserved = reserve_left
-        .map(|logical| (logical * scale).round() as i32)
-        .unwrap_or(0);
-    let occupied_left = reserved + margin; // Stage Manager strip, if visible
-    if let Some((left, _top_px, right, _bottom)) = beside {
-        let overlaps_default = left < default_x + w && right > default_x;
-        // While fly-island is running we move out of its way even if its stage
-        // window is parked away from the default spot only when we would
-        // actually overlap it (or when the sidebar reserves the left edge).
-        if overlaps_default {
-            let gap = (10.0 * scale).round() as i32;
-            let right_candidate = right + gap;
-            let left_candidate = left - w - gap;
-            if reserved > 0 {
-                // The Stage Manager strip owns the left edge, so prefer the right
-                // side of fly-island's stage window, then a free gap on the left.
-                if right_candidate + w <= sw - margin {
-                    x = right_candidate;
-                } else if left_candidate >= occupied_left {
-                    x = left_candidate;
-                }
-            } else if left_candidate >= margin {
-                x = left_candidate;
-            } else if right_candidate + w <= sw - margin {
-                x = right_candidate;
-            }
-        }
-    }
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
     }
 }
 
@@ -365,23 +265,10 @@ unsafe fn do_show(hwnd_raw: isize, activate: bool) {
     }
 }
 
-/// Anchors the island at top-center, or docks it immediately to the left of
-/// `beside` (physical rect) so it does not overlap a running fly-island.
-pub fn place_island(
-    hwnd: HWND,
-    width: f32,
-    height: f32,
-    top: f32,
-    beside: Option<(i32, i32, i32, i32)>,
-    reserve_left: Option<f32>,
-) {
-    post(PoserCmd::PlaceIsland {
+/// Detaches the IME from a window so the launcher receives raw key events.
+pub fn disable_ime(hwnd: HWND) {
+    post(PoserCmd::DisableIme {
         hwnd: hwnd.0 as isize,
-        width,
-        height,
-        top,
-        beside,
-        reserve_left,
     });
 }
 
@@ -416,6 +303,65 @@ pub fn show_window(hwnd: HWND, activate: bool) {
     });
 }
 
+/// Restores (if minimized) and brings a window to the foreground.
+pub fn focus_window(hwnd_raw: isize) {
+    post(PoserCmd::FocusRaw { raw: hwnd_raw });
+}
+
+unsafe fn do_focus_window(hwnd_raw: isize) {
+    let hwnd = raw_hwnd(hwnd_raw);
+    if !is_valid(hwnd) {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg_before = GetForegroundWindow();
+        if fg_before == hwnd {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(fg_before, None);
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let cur_tid = GetCurrentThreadId();
+        // A synthetic Alt keypress lifts the foreground lock for this process.
+        keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        let a1 = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let a2 = if target_tid != fg_tid && target_tid != cur_tid {
+            AttachThreadInput(cur_tid, target_tid, true).as_bool()
+        } else {
+            false
+        };
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let mut fg_after = GetForegroundWindow();
+        if fg_after != hwnd {
+            SwitchToThisWindow(hwnd, true);
+            fg_after = GetForegroundWindow();
+        }
+        if a2 {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if a1 {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        log::debug!(
+            "focus {:#x}: attached {}/{} foreground {:#x} -> {:#x}",
+            hwnd_raw,
+            a1,
+            a2,
+            fg_before.0 as isize,
+            fg_after.0 as isize
+        );
+    }
+}
+
+/// Raw handle of the current foreground window (0 when there is none).
+pub fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
 // ---------------------------------------------------------------------------
 // Window management for Stage Manager
 // ---------------------------------------------------------------------------
@@ -432,7 +378,7 @@ pub struct OpenWindow {
     pub active: bool,
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -652,7 +598,7 @@ unsafe fn inspect_window(hwnd: HWND, out: &mut Vec<OpenWindow>) {
     }
 }
 
-/// Snapshot of the user's top-level windows, most recently active first.
+/// Snapshot of the user's top-level windows, the active one first.
 pub fn list_windows() -> Vec<OpenWindow> {
     let mut out: Vec<OpenWindow> = Vec::new();
     unsafe {
@@ -661,7 +607,6 @@ pub fn list_windows() -> Vec<OpenWindow> {
             LPARAM(&mut out as *mut Vec<OpenWindow> as isize),
         );
     }
-    // Foreground window first, then keep EnumWindows' z-order.
     out.sort_by_key(|w| if w.active { 0 } else { 1 });
     out
 }
@@ -679,68 +624,9 @@ pub fn foreground_exe() -> Option<String> {
     }
 }
 
-/// Restores (if minimized) and brings a window to the foreground.
-pub fn focus_window(hwnd_raw: isize) {
-    post(PoserCmd::FocusRaw { raw: hwnd_raw });
-}
-
-unsafe fn do_focus_window(hwnd_raw: isize) {
-    let hwnd = raw_hwnd(hwnd_raw);
-    if !is_valid(hwnd) {
-        return;
-    }
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let fg_before = GetForegroundWindow();
-        if fg_before == hwnd {
-            return;
-        }
-        let fg_tid = GetWindowThreadProcessId(fg_before, None);
-        let target_tid = GetWindowThreadProcessId(hwnd, None);
-        let cur_tid = GetCurrentThreadId();
-        // A synthetic Alt keypress lifts the foreground lock for this process.
-        keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-        let a1 = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let a2 = if target_tid != fg_tid && target_tid != cur_tid {
-            AttachThreadInput(cur_tid, target_tid, true).as_bool()
-        } else {
-            false
-        };
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        let mut fg_after = GetForegroundWindow();
-        if fg_after != hwnd {
-            SwitchToThisWindow(hwnd, true);
-            fg_after = GetForegroundWindow();
-        }
-        if a2 {
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
-        }
-        if a1 {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
-        log::debug!(
-            "focus {:#x}: attached {}/{} foreground {:#x} -> {:#x}",
-            hwnd_raw,
-            a1,
-            a2,
-            fg_before.0 as isize,
-            fg_after.0 as isize
-        );
-    }
-}
-
-/// Raw handle of the current foreground window (0 when there is none).
-pub fn foreground_hwnd() -> isize {
-    unsafe { GetForegroundWindow().0 as isize }
-}
-
 /// Politely asks a window to close (WM_CLOSE).
 pub fn close_window(hwnd_raw: isize) {
-    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let hwnd = raw_hwnd(hwnd_raw);
     if is_valid(hwnd) {
         unsafe {
             let _ = PostMessageW(
@@ -756,7 +642,7 @@ pub fn close_window(hwnd_raw: isize) {
 /// Copies a window's pixels with `PrintWindow`, crops the invisible DWM frame
 /// and downscales the result into a small `RenderImage` thumbnail.
 pub fn capture_window(hwnd_raw: isize, max_w: i32, max_h: i32) -> Option<Arc<RenderImage>> {
-    let hwnd = HWND(hwnd_raw as *mut c_void);
+    let hwnd = raw_hwnd(hwnd_raw);
     if !is_valid(hwnd) || unsafe { IsIconic(hwnd).as_bool() } {
         return None;
     }
@@ -951,7 +837,7 @@ fn draw_hicon(hicon: HICON, size: u32) -> Option<(u32, u32, Vec<u8>)> {
 /// `PrivateExtractIconsW` at the requested size. This avoids the system "jumbo"
 /// image list: that list caches every icon at 256x256 (256 KB each) inside our
 /// process, which cost ~40 MB for ~180 apps. If direct extraction fails we fall
-/// back to the classic 32 px shell icon of the shortcut itself.
+/// back to the classic shell icon of the shortcut itself.
 pub fn extract_icon(
     shortcut: &Path,
     icon_source: Option<&(PathBuf, i32)>,
@@ -1182,166 +1068,19 @@ pub fn shell_open(path: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// System info
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Default)]
-pub struct TimeInfo {
-    pub year: u16,
-    pub month: u16,
-    pub day: u16,
-    pub day_of_week: u16,
-    pub hour: u16,
-    pub minute: u16,
-    pub second: u16,
-}
-
-pub fn local_time() -> TimeInfo {
-    let st: SYSTEMTIME = unsafe { GetLocalTime() };
-    TimeInfo {
-        year: st.wYear,
-        month: st.wMonth,
-        day: st.wDay,
-        day_of_week: st.wDayOfWeek,
-        hour: st.wHour,
-        minute: st.wMinute,
-        second: st.wSecond,
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct BatteryInfo {
-    pub percent: u8,
-    pub on_ac: bool,
-    pub present: bool,
-}
-
-pub fn battery_info() -> BatteryInfo {
-    let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe {
-        if GetSystemPowerStatus(&mut s).is_err() {
-            return BatteryInfo::default();
-        }
-    }
-    let present = s.BatteryFlag != 128; // BATTERY_FLAG_NO_BATTERY
-    BatteryInfo {
-        percent: if s.BatteryLifePercent <= 100 {
-            s.BatteryLifePercent
-        } else {
-            0
-        },
-        on_ac: s.ACLineStatus == 1,
-        present,
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    /// `NtQuerySystemInformation(SystemProcessInformation = 5, ...)`.
-    fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
-}
-
-static WSP_BUFFER: OnceLock<std::sync::Mutex<Vec<u8>>> = OnceLock::new();
-
-/// Private working set in MiB — the number Task Manager shows in its "Memory"
-/// column. Read from `SYSTEM_PROCESS_INFORMATION.WorkingSetPrivateSize` via
-/// `NtQuerySystemInformation(SystemProcessInformation)`, which is a single
-/// syscall (no PDH runtime, no extra background memory).
-///
-/// Returns `None` if the query fails or the layout does not match, in which
-/// case callers fall back to the total working set.
-#[cfg(target_arch = "x86_64")]
-pub fn own_private_ws_mb() -> Option<f32> {
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
-    // Offsets inside SYSTEM_PROCESS_INFORMATION on x64:
-    //   0  NextEntryOffset (u32)
-    //   8  WorkingSetPrivateSize (i64)
-    //  80  UniqueProcessId (usize)
-    const PID_OFFSET: usize = 80;
-    const MIN_ENTRY: usize = PID_OFFSET + 8;
-
-    let cell = WSP_BUFFER.get_or_init(|| std::sync::Mutex::new(vec![0u8; 512 * 1024]));
-    let mut buf = cell.lock().ok()?;
-    let pid = std::process::id() as usize;
-    loop {
-        let mut needed = 0u32;
-        let status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_PROCESS_INFORMATION,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() as u32,
-                &mut needed,
-            )
-        };
-        if status == STATUS_INFO_LENGTH_MISMATCH {
-            let new_len = (needed as usize).saturating_add(64 * 1024);
-            if new_len > 64 * 1024 * 1024 {
-                return None;
-            }
-            buf.resize(new_len, 0);
-            continue;
-        }
-        if status != 0 {
-            return None;
-        }
-        let mut offset = 0usize;
-        while offset + MIN_ENTRY <= buf.len() {
-            let next = u32::from_ne_bytes(buf[offset..offset + 4].try_into().ok()?) as usize;
-            let ws_private = i64::from_ne_bytes(buf[offset + 8..offset + 16].try_into().ok()?);
-            let unique_pid = usize::from_ne_bytes(
-                buf[offset + PID_OFFSET..offset + PID_OFFSET + 8]
-                    .try_into()
-                    .ok()?,
-            );
-            if unique_pid == pid {
-                return Some(ws_private as f32 / (1024.0 * 1024.0));
-            }
-            if next == 0 {
-                break;
-            }
-            offset = offset.checked_add(next)?;
-        }
-        return None;
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn own_private_ws_mb() -> Option<f32> {
-    None
-}
-
-/// Total working set in MiB (this process), including shareable pages. Used as a
-/// fallback when the private-working-set counter is unavailable.
-pub fn own_memory_mb() -> f32 {
-    unsafe {
-        let mut counters = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
-        if GetProcessMemoryInfo(
-            windows::Win32::System::Threading::GetCurrentProcess(),
-            &mut counters,
-            counters.cb,
-        )
-        .is_ok()
-        {
-            counters.WorkingSetSize as f32 / (1024.0 * 1024.0)
-        } else {
-            0.0
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// fly-island companion integration
+// fly-island companion discovery
 // ---------------------------------------------------------------------------
 
 /// Finds the main fly-island stage window. fly-island.exe can own several
 /// windows (translation, clipboard, pinned images…); the island itself is the
 /// wide stage window pinned to the top edge of the screen.
 pub fn find_fly_island_window() -> Option<isize> {
+    // If fly-island is already hosted, its stage window is a child of our host
+    // window and no longer enumerated as a top-level window.
+    if let Some(hosted) = crate::host::hosted_fly() {
+        return Some(hosted);
+    }
+
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         let out = unsafe { &mut *(lparam.0 as *mut Vec<(isize, RECT)>) };
         unsafe {
@@ -1370,28 +1109,23 @@ pub fn find_fly_island_window() -> Option<isize> {
             LPARAM(&mut candidates as *mut Vec<(isize, RECT)> as isize),
         );
     }
-    if candidates.is_empty() {
-        return None;
-    }
     let described: Vec<String> = candidates
         .iter()
         .map(|(h, r)| format!("{:#x}:({},{})-({},{})", h, r.left, r.top, r.right, r.bottom))
         .collect();
     log::debug!("fly-island windows: {}", described.join(" "));
 
-    // Prefer the wide stage window touching the top edge.
-    let is_stage = |r: &RECT| {
+    // Only real stage windows count: fly-island also owns tiny helper windows
+    // (Tao thread event targets, IME hosts, 16x16 message windows…) that must
+    // never be mistaken for the island.
+    candidates.retain(|(_, r)| {
         let w = r.right - r.left;
-        r.top <= 120 && w >= 700
-    };
+        let h = r.bottom - r.top;
+        w >= 600 && h >= 200 && r.top <= 150
+    });
     candidates
         .iter()
-        .find(|(_, r)| is_stage(r))
-        .or_else(|| {
-            candidates.iter().max_by_key(|(_, r)| {
-                (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64
-            })
-        })
+        .max_by_key(|(_, r)| (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64)
         .map(|(h, _)| *h)
 }
 
@@ -1424,6 +1158,24 @@ pub fn find_fly_island_exe() -> Option<PathBuf> {
 
 pub fn launch_exe(path: &Path) -> bool {
     shell_open(path)
+}
+
+/// Starts fly-island, first clearing any stale fly-island process that lost its
+/// window (for example after DeskDock was force-killed while hosting it).
+pub fn restart_fly_island() -> bool {
+    let Some(exe) = find_fly_island_exe() else {
+        return false;
+    };
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "fly-island.exe"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    launch_exe(&exe)
 }
 
 #[cfg(test)]

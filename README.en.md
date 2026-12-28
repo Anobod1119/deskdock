@@ -2,9 +2,9 @@
 
 # DeskDock
 
-**A macOS-style desktop experience for Windows 11, built natively with Rust + GPUI — Dynamic Island, Launchpad, Stage Manager and glass effects.**
+**A macOS-style desktop experience for Windows 11 built with Rust + GPUI — Dynamic Island (embedding fly-island), Launchpad, Stage Manager and glass effects.**
 
-No WebView. No Electron. No frontend toolchain. One native Windows process.
+DeskDock no longer draws its own Dynamic Island: it embeds [fly-island](https://github.com/flyl1u/fly-island)'s native window into its own top host panel, and pairs it with native GPUI implementations of Launchpad and Stage Manager.
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.101%2B-orange.svg)](rust-toolchain.toml)
@@ -15,79 +15,66 @@ No WebView. No Electron. No frontend toolchain. One native Windows process.
 
 </div>
 
-![DeskDock preview](docs/assets/preview.png)
-
 ## What is DeskDock?
-
-DeskDock recreates a few of the most recognisable macOS desktop interactions on Windows 11 using [GPUI](https://gpui.rs) (Zed's GPU UI framework, rendering through Direct3D 11 / Direct2D / DirectWrite into DirectComposition):
 
 | Module | What it does |
 | --- | --- |
-| **Dynamic Island** | A black capsule pinned to the top-center of the screen. Idle it shows the clock, a live dot, the current media title with animated equaliser bars, the Stage Manager state and battery. Hovering for ~170 ms expands it into a glass dashboard. |
-| **Launchpad** | A full-screen acrylic overlay that scans every Start Menu shortcut, shows a searchable 7-column grid with real high-resolution shell icons, and launches apps with a click or Enter. |
-| **Stage Manager** | A glass strip on the left edge that groups open windows by app. The current stage gets a large live thumbnail; other apps sit below as cards. Click to switch, hit `×` to close a window. |
-| **Glass effects** | The Launchpad uses Windows acrylic blur (`WindowBackgroundAppearance::Blurred`); the island and sidebar are painted with layered translucent gradients, hairline strokes and soft colour washes. |
-| **fly-island companion** | Detects, launches and focuses [fly-island](https://github.com/flyl1u/fly-island) and moves the compact DeskDock capsule out of its way while it is running. |
+| **Dynamic Island (embedded fly-island)** | DeskDock no longer renders its own island. A dedicated thread owns a transparent, click-through Win32 host window at the screen origin; fly-island's native window is reparented into it as a `WS_CHILD`, and a guard thread restores the child relationship whenever fly-island (tao) rewrites its window style. Collapsed/expanded states, todos, lyrics, agents, notifications and settings are all fly-island's own UI. |
+| **Launchpad** | Full-screen acrylic overlay that scans every Start Menu shortcut, with search, arrow-key navigation and Enter to launch (native GPUI). |
+| **Stage Manager** | A glass strip on the left edge that groups open windows by app, shows a live thumbnail for the current stage, switches windows on click and sends `WM_CLOSE` from the `×` button (native GPUI). |
+| **Glass effects** | Windows acrylic blur on Launchpad (`WindowBackgroundAppearance::Blurred`), layered translucent gradients and strokes on the sidebar; the island's liquid-glass material is drawn by fly-island itself. |
 
-The only runtime dependency is the Rust standard library plus Win32/WinRT bindings from the `windows` crate. Icons are hand-written SVGs inlined at compile time. There are no bundled fonts or frontend assets.
+## Preview
 
-## Highlights
+### Launchpad
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/island.png" width="420" alt="Dynamic Island expanded"><br><sub>Dynamic Island — hover to expand into a glass dashboard</sub></td>
-<td align="center"><img src="docs/assets/stage.png" width="200" alt="Stage Manager"><br><sub>Stage Manager — live thumbnails grouped by app</sub></td>
-</tr>
-</table>
+<p align="center"><img src="docs/assets/launchpad.png" width="860" alt="Launchpad"></p>
 
-<p align="center"><img src="docs/assets/launchpad.png" width="820" alt="Launchpad"><br><sub>Launchpad — search, arrow keys, Enter to launch, Esc to close</sub></p>
+- Scans the Start Menu program trees, resolves `.lnk` shortcuts and deduplicates by name (183 apps on the test machine).
+- Extracts 56 px icons directly from each shortcut's icon location with `PrivateExtractIconsW`, avoiding the system JUMBO image list (which caches every icon at 256×256 inside our process — about 42 MB for 183 apps).
+- Search matches display names and target executable names case-insensitively (`wechat` finds 微信). `↑ ↓ ← →` move, `Enter` launches, `Esc` closes.
 
-- **Now playing from Windows SMTC** (System Media Transport Controls): whatever registers a media session (Spotify, browsers, NetEase Cloud Music, QQ Music, Bilibili, Douyin, …) shows up on the island with working play/pause, previous and next controls.
-- **Pin & collapse**: pin the expanded panel so it stays open, or collapse it with one click.
-- **Search matches display names and executable names**, case-insensitively (`wechat` finds 微信). Up/Down jump a full row at a time.
-- **Stage thumbnails** are captured on a worker thread with `PrintWindow`, cropped to the visible DWM frame, downscaled to at most `336×210` and dropped as soon as the window closes. Near-blank captures (some terminals, protected or full-screen surfaces) gracefully fall back to a gradient placeholder card.
-- **Docking without overlap**: while fly-island runs, the compact capsule docks beside its stage window; with the Stage Manager strip visible it prefers the right side, otherwise the left, and returns to top-center when fly-island exits.
+### Stage Manager
+
+<p align="center"><img src="docs/assets/stage.png" width="300" alt="Stage Manager"></p>
+
+- A worker thread snapshots visible top-level windows every 1.5 s (filtering cloaked UWP apps, tool windows, shell surfaces and DeskDock itself) and captures `PrintWindow` thumbnails scaled to at most `336×210`.
+- The foreground app's group is shown as the current stage; click a card to restore/focus that window, use `×` to close it. Blank captures or minimised windows fall back to gradient placeholder cards.
+
+### Dynamic Island (embedded fly-island)
+
+The self-drawn island has been removed. The island on top of the screen is the embedded fly-island window itself; DeskDock discovers/starts fly-island (cleaning up window-less stale instances first), keeps it hosted inside the transparent host panel, lets `Ctrl+Alt+I` hide/show the whole host, and detaches it cleanly on exit so fly-island keeps running on its own.
+
+> New UI and motion polish will follow design reference images and replace the island screenshots afterwards.
 
 ## Memory
 
-> Goal: **DeskDock's working set stays under 40 MB** (release build, idle).
+> Goal: **DeskDock working set under 40 MB** (release build, Task Manager "Memory" column).
 
 **Environment**: AMD Ryzen 9 7945HX · 24 GB RAM · NVIDIA GeForce RTX 4060 Laptop GPU, Windows 11 Pro 26H2 (Build 26300), single 1920×1080 display @ 100%.
 
-**Method** — launch the release binary (`cargo build --release`, a single 8.7 MB exe), let it settle for 6 seconds, then sample with the bundled script. It reads the same **private working set** that Task Manager shows in its "Memory" column (`\Process(deskdock)\Working Set - Private`) and also reports total working set and commit size:
-
-```powershell
-./scripts/measure-memory.ps1 -Samples 8 -IntervalSeconds 2
-```
-
 | Scenario | Task Manager "Memory"<br>(private working set) | Total working set<br>(incl. shareable pages) | Commit | Samples |
 | --- | --- | --- | --- | --- |
-| Idle after launch (Launchpad never opened) | avg **27.2 MB** / max **27.2 MB** | avg 83.9 MB / max 83.9 MB | peak 93.8 MB | 8 × 2 s |
-| Dynamic Island expanded (hover) | avg **35.7 MB** / max **36.8 MB** | avg 93.9 MB / max 95.0 MB | peak 115.3 MB | 3 × 2 s |
-| Launchpad open (183 apps) | avg **36.1 MB** / max **37.1 MB** | avg 94.1 MB / max 95.2 MB | peak 127.2 MB | 4 × 2 s |
+| Idle after launch (fly-island hosted, Launchpad never opened) | avg **26.8 MB** / max **26.9 MB** | avg 79.8 MB / max 79.9 MB | peak 92.5 MB | 6 × 2 s |
+| Launchpad open (183 apps) | avg **35.2 MB** / max **37.7 MB** | avg 88.9 MB / max 91.4 MB | peak 126.0 MB | 4 × 2 s |
+| After closing Launchpad | avg **37.2 MB** (one 43.8 MB transient) | avg 90.8 MB | peak 116.1 MB | 3 × 2 s |
 
-Peak total working set was 107.2 MB. **By Task Manager's definition, all three scenarios stay under 40 MB.**
+**By Task Manager's definition, idle and Launchpad-open both stay under 40 MB.**
 
-How to read the two numbers:
+- Only **`deskdock.exe` itself** is counted. fly-island and its WebView2 processes are separate processes (~100 MB range) and are not part of this figure.
+- Total working set of 80–91 MB includes shareable D3D11 / DirectComposition / GPU-driver / DirectWrite pages, which are not counted in Task Manager's per-process memory.
+- Reference: a blank GPUI 0.3.0 window in a release build uses about **16 MB private / 55 MB total working set** here; DeskDock's Launchpad, Stage Manager, 183 app icons and thumbnail capture add roughly **11 MB of private memory**. The island host is a plain Win32 window without an extra swapchain.
+- The early JUMBO icon list (~42 MB) and a PDH counter (~8 MB) have been removed; the self-drawn island and SMTC media polling thread were deleted with this redesign.
 
-- **Task Manager "Memory" = private working set** — physical pages owned exclusively by the process. 27.2 MB idle, 35.7 MB with the island expanded, 36.1–37.1 MB with Launchpad open.
-- **Total working set of 84–95 MB** also includes shareable pages: the D3D11 / DirectComposition pipeline, the NVIDIA user-mode driver, DirectWrite font caches, system DLLs. Those pages are shared between processes and are not counted in Task Manager's per-process memory.
-- For reference, a blank GPUI 0.3.0 window in a release build uses about **16 MB private / 55 MB total working set** on this machine. DeskDock's three overlay windows, 183 apps and icons, Stage Manager previews and media polling add roughly **11 MB of private memory** on top of that baseline.
-- The "MB 内存" tile in the expanded island reads the same `WorkingSetPrivateSize` value once per second through `NtQuerySystemInformation(SystemProcessInformation)` (34.5 MB in the screenshot).
-- An earlier build used the system JUMBO image list, which caches every icon at 256×256 inside our process (~256 KB × 183 ≈ 42 MB). Switching to `PrivateExtractIconsW` with 56 px icons cut idle total working set from about 119 MB to about 84 MB (27.2 MB private working set). The in-app readout first used a PDH counter, but the PDH runtime cost ~8 MB extra, so it now uses a single system call instead.
-- If your measurements are noticeably higher (many browser tabs, multiple 4K screens, another GPU driver), please open an issue with your environment — we keep optimising.
+Reproduce with `./scripts/measure-memory.ps1 -Samples 8 -IntervalSeconds 2`.
 
-## Requirements
+## Requirements & quick start
 
-- Windows 11 x64 (Windows 10 1809+ may work but is untested)
-- To build: Rust **1.101.0+** (pinned in `rust-toolchain.toml`) and Visual Studio Build Tools with the *Desktop development with C++* workload
-- No WebView2, .NET or VC++ redistributable is required at runtime (CRT is statically linked)
+- Windows 11 x64
+- **fly-island** (recommended): install from [fly-island Releases](https://github.com/flyl1u/fly-island/releases/latest) so DeskDock can embed it as the island; without it, Launchpad and Stage Manager still work.
+- Building: Rust **1.101.0+** and Visual Studio Build Tools (*Desktop development with C++*).
 
-## Quick start
-
-Download `DeskDock-windows-x64.zip` from [GitHub Releases](https://github.com/Anobod1119/deskdock/releases) (or the [Gitee mirror](https://gitee.com/wzh1119/deskdock/releases)), extract it and double-click `DeskDock.exe`. There is no main window: the island appears at the top and Stage Manager on the left.
-
-Build from source:
+Download `DeskDock-windows-x64.zip` from [GitHub Releases](https://github.com/Anobod1119/deskdock/releases) (or the [Gitee mirror](https://gitee.com/wzh1119/deskdock/releases)), extract and run `DeskDock.exe`. To build from source:
 
 ```powershell
 git clone https://github.com/Anobod1119/deskdock.git
@@ -95,53 +82,46 @@ cd deskdock
 cargo run --release
 ```
 
-The first build compiles GPUI and the D3D11 renderer, which takes a few minutes.
-
-## Shortcuts & controls
+## Shortcuts
 
 | Shortcut / action | Effect |
 | --- | --- |
-| `Ctrl + Alt + Space` | Toggle Launchpad (global hotkey) |
+| `Ctrl + Alt + Space` | Toggle Launchpad |
 | `Ctrl + Alt + S` | Toggle the Stage Manager sidebar |
-| `Ctrl + Alt + I` | Hide / show the Dynamic Island (the process keeps running) |
-| Hover the capsule | Expand after ~170 ms; collapse ~420 ms after leaving (unless pinned) |
-| Pin / collapse buttons | Pin the expanded panel / collapse immediately |
-| Launchpad `↑ ↓ ← →` | Move selection (up/down jump 7 apps, one row) |
+| `Ctrl + Alt + I` | Hide / show the island host (and the embedded fly-island) |
+| Launchpad `↑ ↓ ← →` | Move selection (up/down jump one row of 7) |
 | Launchpad `Enter` / click | Launch the selected app and close Launchpad |
 | Launchpad `Esc` | Close Launchpad |
 | Stage Manager click / `×` | Focus (restore) that window / send `WM_CLOSE` |
+| Dynamic Island | Interaction (click/hover trigger, panels) is entirely fly-island's own |
 
-## fly-island integration
+**Graceful exit**: send `WM_CLOSE` to the `DeskDockIslandHost` window; DeskDock detaches fly-island (restoring it as a normal top-level window) before quitting, so fly-island keeps running. **Do not force-kill DeskDock** (`Stop-Process -Force` / `taskkill /F`): the hosted fly-island window is destroyed with its parent; DeskDock cleans up the stale fly-island instance and restarts it on the next launch.
 
-[fly-island](https://github.com/flyl1u/fly-island) is a full-featured Tauri 2 + React Dynamic Island for Windows. DeskDock integrates with it as a **companion** instead of embedding its window:
+## How the fly-island embedding works
 
-1. **Discovery** — enumerates visible `fly-island.exe` windows, picks the wide stage window pinned to the top edge, and probes common install paths (`%LOCALAPPDATA%\fly-island\fly-island.exe`, `%ProgramFiles%\fly-island\fly-island.exe`, …). Override with the `DESKDOCK_FLY_ISLAND` environment variable.
-2. **Card button** — not installed → *Download* opens its Releases page; installed but not running → *Launch*; running → *Focus* brings its main window forward.
-3. **Automatic avoidance** — while fly-island runs (and when it overlaps the centred capsule slot), the compact capsule docks to the left of its stage window when the sidebar is hidden, or to the right when the sidebar occupies the left edge. When fly-island exits, the capsule returns to top-center.
-4. **Why not host it with `SetParent`?** fly-island is a separate WebView2 app, not a linkable Rust library. It repositions and resizes its own window at runtime to fit its island layout, so reparenting it would fight its geometry, focus and click-through logic. Its multi-process WebView2 runtime would also blow past the 40 MB budget. Keeping both apps native and coordinating only placement and entry points is the robust integration.
+1. **Transparent host window** — the `deskdock-host` thread creates a plain Win32 window at `(0, 0)` sized `screen width × (screen height − 100)`, made transparent with `DwmEnableBlurBehindWindow`; `WM_NCHITTEST` lets clicks pass through wherever the island is not present.
+2. **No moving needed** — the host client origin equals the screen origin, so after `SetParent(fly, host)` fly-island's self-computed stage coordinates such as `(410, 0)` remain valid. Its geometry, resize and expand logic work unmodified.
+3. **Guard thread** — tao rewrites `GWL_STYLE` back to top-level styles whenever fly-island toggles cursor passthrough or focus, which can kick the child out of our host. `deskdock-host-guard` checks every 4 ms and immediately re-parents/restores `WS_CHILD`.
+4. **Mouse routing** — clicks are delegated to the child hierarchy only when the cursor is inside the child rect and fly-island has not set `WS_EX_TRANSPARENT` (i.e. the cursor is over the island shape); everywhere else the host returns `HTTRANSPARENT`.
+5. **Avoiding game detection** — the host stays activatable (so WebView2 receives clicks/focus) but stops 100 px above the monitor bottom: a foreground window covering the whole monitor would be treated as a fullscreen game by fly-island and retract the island.
+6. **Startup & recovery** — if fly-island is installed but not running, DeskDock kills any stale window-less instance and relaunches it; the 1.5 s Stage Manager poll discovers the window and embeds it.
+7. **Why not a GPUI window as host?** GPUI's Windows backend uses `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition, which hides child HWNDs behind its swapchain (verified). The host is therefore a plain Win32 window on its own thread.
 
-## How the glass is made
-
-- **Launchpad**: the window requests `WindowBackgroundAppearance::Blurred`; GPUI's Windows backend enables `ACCENT_ENABLE_ACRYLICBLURBEHIND` via `SetWindowCompositionAttribute`, and GPUI's per-pixel transparent DirectComposition surface layers a dark translucent gradient on top of the blurred desktop.
-- **Island / sidebar**: `WindowBackgroundAppearance::Transparent` plus custom glass — near-black gradients, `rgba(255,255,255,0.10–0.24)` strokes and fills, soft blue/purple/pink colour washes and 22–30 px rounded corners clipped by the window.
-- Every overlay uses `WindowKind::PopUp` (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`), so it stays out of the taskbar and Alt+Tab and floats above normal windows.
-
-See [docs/architecture.md](docs/architecture.md) for the event flow, threading model and Win32 details.
+See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Project layout
 
 ```text
 src/
-  main.rs       entry point: channels, worker threads, three windows
-  state.rs      AppState + BgEvent handling + unit tests
-  island.rs     Dynamic Island view (animation, dashboard, media controls)
+  main.rs       entry point: channels, worker threads, Launchpad + Stage Manager windows, quit hooks
+  host.rs       plain Win32 island host thread + guard thread + fly-island embed/detach
+  state.rs      AppState, BgEvent handling and unit tests
   launchpad.rs  Launchpad view
   stage.rs      Stage Manager view
-  media.rs      Windows SMTC worker thread
-  win.rs        all unsafe Win32 helpers (window poser thread, hotkeys, icons, previews)
+  win.rs        all unsafe Win32 helpers (hotkeys, poser thread, icons, previews, fly-island discovery)
   theme.rs      design tokens
   icons.rs      inline SVG icons
-assets/icons/   14 hand-written SVG icons
+assets/icons/   4 hand-written SVG icons
 docs/           architecture notes and README images
 scripts/        measure-memory.ps1, push-all.ps1
 .github/        CI, release, Gitee mirror workflows, issue/PR templates
@@ -156,57 +136,47 @@ cargo test --all-targets
 cargo build --release
 ```
 
-- Set `RUST_LOG=debug` for verbose logs (window enumeration, fly-island discovery, media sessions). Release builds use the Windows GUI subsystem, so there is no console window.
-- CI runs fmt, clippy, unit tests and a release build on `windows-latest`, and uploads the binary artifact, and publishes a GitHub Release when a `v*` tag is pushed.
+- Set `RUST_LOG=debug` for verbose logs (window enumeration, fly-island embedding/host guard, Launchpad and Stage Manager). Release builds use the GUI subsystem.
+- 5 unit tests cover app search/filtering, friendly app names, thumbnail sizing and UTF-16 conversion.
+- CI runs fmt, clippy, tests and a release build on `windows-latest`; pushing `v*` tags publishes a GitHub Release; `main`/tag updates are mirrored to Gitee through the `Mirror to Gitee` workflow.
 
 ## Roadmap
 
-- [ ] Settings panel: custom hotkeys, module toggles, glass intensity, run at login, tray icon
+- [ ] Redesign host panel UI & motion from design reference images (glass frame, shadow, transitions tied to fly-island's expanded size)
+- [ ] Tray icon / menu: show/hide modules, graceful quit, launch at login
+- [ ] Settings panel: custom hotkeys, module toggles
 - [ ] IME composition and pinyin-initial search in Launchpad
 - [ ] Multi-monitor support
-- [ ] Optional Stage Manager "focus mode" that minimises other apps when switching stages
-- [ ] More live activities (downloads, timers, weather) and dual-source auto-update
+- [ ] Optional Stage Manager focus mode
 
 ## Open source & maintenance
 
 | Item | Location |
 | --- | --- |
 | License | [LICENSE](LICENSE) (MIT) |
-| Contributing guide | [CONTRIBUTING.md](CONTRIBUTING.md) (written in Chinese, English contributions welcome) |
+| Contributing guide | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Code of Conduct | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) |
 | Security policy | [SECURITY.md](SECURITY.md) |
 | Changelog | [CHANGELOG.md](CHANGELOG.md) |
 | CI / Release / Gitee mirror | `.github/workflows/` |
 | Issue & PR templates | `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md` |
 
-**Dual-repository workflow** (GitHub is the canonical repo, Gitee is a read-only mirror):
-
-1. Create an empty public repository named `deskdock` on both GitHub and Gitee.
-2. Add both remotes and push once:
-
-   ```powershell
-   git remote add origin https://github.com/<you>/deskdock.git
-   git remote add gitee  https://gitee.com/<you>/deskdock.git
-   ./scripts/push-all.ps1
-   ```
-
-3. Add repository secrets `GITEE_REPO` (`<you>/deskdock`) and `GITEE_TOKEN` (Gitee personal token with the `projects` scope) on GitHub. The `Mirror to Gitee` workflow then keeps `main` and tags in sync; without the secrets it skips silently.
-4. Releases: bump `Cargo.toml` + `CHANGELOG.md`, commit, then `git tag -a vX.Y.Z -m "DeskDock vX.Y.Z"` and `git push origin main --follow-tags`. Attach the same zip and changelog to the Gitee release page.
-
-> Repositories: GitHub (canonical) <https://github.com/Anobod1119/deskdock> · Gitee mirror <https://gitee.com/wzh1119/deskdock>.
+Repositories: GitHub (canonical) <https://github.com/Anobod1119/deskdock> · Gitee mirror <https://gitee.com/wzh1119/deskdock>. Gitee mirroring is automatic via the `GITEE_REPO` / `GITEE_TOKEN` repository secrets; `scripts/push-all.ps1` pushes both remotes locally.
 
 ## Known limitations
 
-- Windows 11 x64 only; all overlays and icon placement target the primary monitor (no multi-monitor support yet).
-- To keep Latin/pinyin search reliable, Launchpad detaches the IME while open, so Chinese characters cannot be composed directly in the search box; search Chinese-named apps by their English or executable name (e.g. `wechat` → 微信).
-- Stage Manager groups, previews and switches windows but does not truly hide other apps' windows the way macOS does. Windows Terminal, exclusive full-screen games and protected windows may show a placeholder card instead of a live preview.
-- The fly-island integration is window-level (discovery, focus, launch, placement), not an embedding of its functionality.
-- Memory numbers were measured on a single 1080p display; GPU drivers, DPI, wallpapers and window count may shift them by a few MB.
+- Windows 11 x64, primary monitor only (no multi-monitor Launchpad/sidebar yet).
+- The island requires fly-island to be installed; without it there is no top island (Launchpad and Stage Manager still work).
+- Embedding uses a guard thread against tao's style rewrites; for a few milliseconds during cursor enter/leave the child relationship may be corrected. Normal click-to-expand, collapse and input work.
+- Force-killing DeskDock destroys the hosted fly-island window; use graceful `WM_CLOSE` exit. Stale fly-island instances are cleaned up on the next start.
+- The host window is `screen height − 100` tall; fly-island panels taller than that would be clipped at the bottom.
+- Launchpad detaches the IME while open, so Chinese characters cannot be composed directly in its search box; search by English or executable name instead.
+- Stage Manager groups, previews and switches windows but does not truly hide other apps' windows; terminals or protected surfaces may show placeholder cards.
+- Memory numbers were measured on a single 1080p display; GPU drivers, DPI and window count may shift them by a few MB.
 
 ## Acknowledgements & license
 
-- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) by Zed Industries (Apache-2.0) — the GPU UI framework and its Windows backend.
-- [fly-island](https://github.com/flyl1u/fly-island) by flyl1u (GPL-3.0) — inspiration and companion app. DeskDock contains none of its code and only interoperates with it at runtime via window enumeration and executable discovery.
-- Icons are hand-written SVGs in a Lucide-like line style.
+- [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) by Zed Industries (Apache-2.0).
+- [fly-island](https://github.com/flyl1u/fly-island) by flyl1u (GPL-3.0) — the island itself; DeskDock contains none of its code and only hosts its window at runtime as a separate process.
 
 DeskDock is released under the [MIT License](LICENSE).
