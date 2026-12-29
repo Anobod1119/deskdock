@@ -1,0 +1,784 @@
+//! Network plugin (NetworkManager): connectivity icon in the bar (or a chip
+//! with the network's name and / or its signal, `bar_style`); a panel
+//! with the current connection as a hero (signal, band, live throughput),
+//! the Wi-Fi radio switch, rescan, saved VPNs with a connect switch, and
+//! nearby networks with signal bars, lock badges and connect / disconnect
+//! actions.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::SharedString;
+use gpui::{AnyElement, App, FontWeight, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px, size};
+use mandara_config::ShellConfig;
+use mandara_config::bar_display::{BarDisplay, NETWORK_BAR_WIDTH, NETWORK_BAR_WIDTH_RANGE, NetworkBar};
+use mandara_core::{ToGpui, oklab_gradient};
+use mandara_i18n::{Lang, t, tf, tk};
+use mandara_plugins::{ArgKind, ArgSpec, CommandSpec, Output, PanelCx, PanelSpec, PluginInstance, PluginManifest, PluginRegistry, Zone};
+use mandara_services::nm_admin::{self, DbusNm, VpnInfo};
+use mandara_services::network::{AccessPoint, Connectivity, NetworkCommand, NetworkState, strength_tier};
+use mandara_theme::MandaraPalette;
+use serde_json::json;
+
+use super::bar_chip;
+use super::panel_fx::{
+    self, ANGLE_DIAGONAL_DEG, Cached, HEADER_H, PanelShape, SECTION_H_PX, WASH_SOFT, empty_state, header, partner, percent_text, pill_button, readable, redraw_in, section,
+    signal_bars, wash,
+};
+use super::settings_cache::{ConfigSettings, SettingsCache};
+use crate::bidi::Bidi as _;
+use crate::hub::Domains;
+use super::{domain_view, json};
+use crate::fonts::tabular_nums;
+use crate::hub::hub;
+use crate::icons::icon;
+use crate::kit::{icon_button, reveal, text};
+use crate::state::update_config;
+use crate::widgets::system::format_bytes;
+
+pub const ID: &str = "network";
+
+const PANEL_W: f32 = 372.0;
+/// Panel height before the first layout pass.
+const INITIAL_PANEL_H: f32 = 360.0;
+const PAD: f32 = 14.0;
+const HERO_H: f32 = 96.0;
+const ROW_H: f32 = 48.0;
+/// Other Wi-Fi networks listed (`networks_shown`).
+pub const DEFAULT_NETWORKS_SHOWN: i64 = 7;
+pub const NETWORKS_SHOWN_RANGE: (i64, i64) = (1, 20);
+/// Saved VPNs listed (`vpns_shown`).
+pub const DEFAULT_VPNS_SHOWN: i64 = 4;
+pub const VPNS_SHOWN_RANGE: (i64, i64) = (1, 20);
+/// While the panel is open, saved VPNs are read again this often, so
+/// profiles imported or removed elsewhere show up (a change in the
+/// connected set reloads at once).
+const VPN_REFRESH: Duration = Duration::from_secs(5);
+const GAP: f32 = 12.0;
+/// Height of the "no networks" empty state.
+const EMPTY_LIST_H: f32 = 96.0;
+/// Gap between the networks section label and its list.
+const LIST_LABEL_GAP_PX: f32 = 4.0;
+/// Gap between the header controls.
+const CONTROLS_GAP_PX: f32 = 6.0;
+/// Rescan button side.
+const SCAN_BUTTON_PX: f32 = 30.0;
+/// Bar status glyph and its alpha while disconnected.
+const BAR_ICON_PX: f32 = 15.0;
+const BAR_OFFLINE_ALPHA: f32 = 0.6;
+/// Fixed width of a chip's strength figure, so `9%` → `10%` never shifts
+/// its neighbours.
+const BAR_STRENGTH_W_PX: f32 = 28.0;
+/// Signal strength is reported in percent.
+const PERCENT: f32 = 100.0;
+
+/// Lower bounds of the 6 GHz and 5 GHz Wi-Fi bands.
+const BAND_6GHZ_FROM_MHZ: u32 = 5900;
+const BAND_5GHZ_FROM_MHZ: u32 = 4900;
+
+/// Throughput sampling cadence while the panel is visible.
+const RATE_EVERY: Duration = Duration::from_secs(1);
+/// A sample younger than this is not retaken (absorbs timer jitter).
+const RATE_MIN_GAP: Duration = Duration::from_millis(900);
+/// Shortest interval used to divide byte deltas (guards tiny `dt`).
+const RATE_MIN_DT_S: f64 = 0.1;
+
+// Hero card.
+/// Hero background: OKLCH lightness of the primary / tertiary stops and
+/// `(share of chroma kept, chroma cap)` per stop, on dark and light themes.
+const HERO_DARK_L: (f32, f32) = (0.29, 0.22);
+const HERO_DARK_CHROMA: ((f32, f32), (f32, f32)) = ((0.55, 0.07), (0.5, 0.055));
+const HERO_LIGHT_L: (f32, f32) = (0.93, 0.955);
+const HERO_LIGHT_CHROMA: ((f32, f32), (f32, f32)) = ((0.35, 0.045), (0.3, 0.035));
+/// Hero gradient angle.
+const HERO_ANGLE_DEG: f32 = 125.0;
+const HERO_PAD_X_PX: f32 = 14.0;
+const HERO_GAP_PX: f32 = 14.0;
+const HERO_GLYPH_PX: f32 = 52.0;
+const HERO_ICON_PX: f32 = 24.0;
+/// Disconnected glyph wash `(start, end)` alphas.
+const HERO_IDLE_WASH: (f32, f32) = (0.1, 0.06);
+const HERO_TITLE_PX: f32 = 16.0;
+const HERO_LINE_GAP_PX: f32 = 2.0;
+const RATES_TOP_PX: f32 = 4.0;
+const RATES_GAP_PX: f32 = 12.0;
+const RATE_ARROW_GAP_PX: f32 = 4.0;
+
+// Access point rows.
+const ROW_PAD_X_PX: f32 = 10.0;
+const ROW_RADIUS_PX: f32 = 12.0;
+const ROW_GAP_PX: f32 = 12.0;
+const ROW_BARS_W_PX: f32 = 18.0;
+const ROW_DETAIL_GAP_PX: f32 = 4.0;
+const LOCK_ICON_PX: f32 = 10.0;
+/// VPN row glyph, centred in the signal-bars column.
+const VPN_ICON_PX: f32 = 16.0;
+
+pub fn status_icon(state: &NetworkState) -> &'static str {
+    match state.connectivity {
+        Connectivity::Ethernet => "ethernet",
+        Connectivity::Wifi => {
+            const TIERS: [&str; 5] = ["wifi-0", "wifi-1", "wifi-2", "wifi-3", "wifi-4"];
+            TIERS[usize::from(strength_tier(state.strength)).min(TIERS.len() - 1)]
+        }
+        _ if !state.wifi_enabled => "wifi-off",
+        _ => "wifi-0",
+    }
+}
+
+fn request(cx: &mut App, command: NetworkCommand) -> Result<Output, String> {
+    let service = hub(cx).read(cx).network_service.clone().ok_or("network service unavailable")?;
+    Ok(Output::Pending(service.request(command)))
+}
+
+fn send(cx: &mut App, command: NetworkCommand) {
+    if let Some(s) = hub(cx).read(cx).network_service.clone() {
+        s.send(command);
+    }
+}
+
+/// A small pill switch (shared with other plugins).
+pub fn switch(on: bool, palette: &MandaraPalette) -> impl IntoElement {
+    panel_fx::switch(on, palette)
+}
+
+fn band(ap: &AccessPoint) -> &'static str {
+    if ap.frequency_mhz > BAND_6GHZ_FROM_MHZ {
+        "6 GHz"
+    } else if ap.frequency_mhz > BAND_5GHZ_FROM_MHZ {
+        "5 GHz"
+    } else {
+        "2.4 GHz"
+    }
+}
+
+// ── Live throughput (from sysfs counters of the default-route interface) ─
+
+#[derive(Default)]
+struct Rates {
+    iface: Option<String>,
+    last: Option<(u64, u64, Instant)>,
+    down: f64,
+    up: f64,
+    /// A sysfs read is running on the background executor.
+    in_flight: bool,
+    down_text: Cached<u64>,
+    up_text: Cached<u64>,
+}
+
+#[cfg(target_os = "freebsd")]
+fn default_iface() -> Option<String> {
+    mandara_services::freebsd::net::default_interface()
+}
+
+#[cfg(target_os = "freebsd")]
+fn counters(iface: &str) -> Option<(u64, u64)> {
+    mandara_services::freebsd::net::traffic().into_iter().find(|(name, _, _)| name == iface).map(|(_, rx, tx)| (rx, tx))
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn default_iface() -> Option<String> {
+    std::fs::read_to_string("/proc/net/route")
+        .ok()?
+        .lines()
+        .skip(1)
+        .find(|l| l.split_whitespace().nth(1) == Some("00000000"))
+        .and_then(|l| l.split_whitespace().next())
+        .map(str::to_string)
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn counters(iface: &str) -> Option<(u64, u64)> {
+    let read = |f: &str| std::fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{f}")).ok()?.trim().parse::<u64>().ok();
+    Some((read("rx_bytes")?, read("tx_bytes")?))
+}
+
+/// One blocking read of the default-route interface and its counters.
+fn read_counters() -> (Option<String>, Option<(u64, u64)>) {
+    let iface = default_iface();
+    let counters = iface.as_deref().and_then(counters);
+    (iface, counters)
+}
+
+impl Rates {
+    fn due(&self) -> bool {
+        !self.in_flight && self.last.is_none_or(|(_, _, t)| t.elapsed() >= RATE_MIN_GAP)
+    }
+
+    /// Folds a read taken at `now` into the rates.
+    fn apply(&mut self, (iface, counters): (Option<String>, Option<(u64, u64)>), now: Instant) {
+        if iface != self.iface {
+            self.iface = iface;
+            self.last = None;
+        }
+        let Some((rx, tx)) = counters else { return };
+        if let Some((prx, ptx, at)) = self.last {
+            let dt = now.duration_since(at).as_secs_f64().max(RATE_MIN_DT_S);
+            self.down = rx.saturating_sub(prx) as f64 / dt;
+            self.up = tx.saturating_sub(ptx) as f64 / dt;
+        }
+        self.last = Some((rx, tx, now));
+    }
+}
+
+/// Starts a throughput read off the UI thread when one is due; re-renders
+/// the calling view when it lands (sysfs reads never block a frame).
+fn sample_rates(rates: &Rc<RefCell<Rates>>, window: &gpui::Window, cx: &mut App) {
+    if !rates.borrow().due() {
+        return;
+    }
+    rates.borrow_mut().in_flight = true;
+    let view = window.current_view();
+    let task = cx.background_executor().spawn(async { read_counters() });
+    let rates = rates.clone();
+    cx.spawn(async move |cx| {
+        let read = task.await;
+        {
+            let mut r = rates.borrow_mut();
+            r.in_flight = false;
+            r.apply(read, Instant::now());
+        }
+        cx.update(|cx| cx.notify(view));
+    })
+    .detach();
+}
+
+fn rate(bytes_per_sec: &u64) -> String {
+    tf("{size}/s", &[("size", &format_bytes(*bytes_per_sec))])
+}
+
+// ── VPNs (saved NetworkManager VPN and WireGuard profiles) ───────────────
+
+/// The panel's VPN list, read off the UI thread while the panel is open.
+#[derive(Default)]
+struct Vpns {
+    list: Vec<VpnInfo>,
+    /// When the list was last read, and the connected VPNs it was read for.
+    read: Option<(Instant, Vec<String>)>,
+    in_flight: bool,
+    /// Profiles (uuids) being switched.
+    busy: HashSet<String>,
+    /// The last failed switch: `(uuid, message)`, shown on its row.
+    error: Option<(String, String)>,
+}
+
+/// Runs blocking NetworkManager work on its own thread (as the `network vpn`
+/// commands do) and hands the result to `done` on the UI thread.
+fn nm_work<T: Send + 'static>(cx: &mut App, f: impl FnOnce(&DbusNm) -> anyhow::Result<T> + Send + 'static, done: impl FnOnce(anyhow::Result<T>, &mut App) + 'static) {
+    let (tx, rx) = async_channel::bounded(1);
+    // A thread that fails to start drops `tx`, which ends the wait below.
+    let _ = std::thread::Builder::new().name("mandara-nm".into()).spawn(move || {
+        let _ = tx.send_blocking(DbusNm::connect().and_then(|nm| f(&nm)));
+    });
+    cx.spawn(async move |cx| {
+        let result = rx.recv().await.unwrap_or_else(|_| Err(anyhow::anyhow!(t("The service did not reply"))));
+        cx.update(|cx| done(result, cx));
+    })
+    .detach();
+}
+
+/// Reads the saved VPNs when the connected set changed or the list is
+/// older than [`VPN_REFRESH`]; re-renders the calling view when it lands.
+fn load_vpns(vpns: &Rc<RefCell<Vpns>>, connected: &[String], window: &gpui::Window, cx: &mut App) {
+    {
+        let mut v = vpns.borrow_mut();
+        if v.in_flight || v.read.as_ref().is_some_and(|(at, seen)| seen == connected && at.elapsed() < VPN_REFRESH) {
+            return;
+        }
+        v.in_flight = true;
+        v.read = Some((Instant::now(), connected.to_vec()));
+    }
+    let view = window.current_view();
+    let vpns = vpns.clone();
+    nm_work(cx, |nm| nm_admin::vpns(nm), move |result, cx| {
+        {
+            let mut v = vpns.borrow_mut();
+            v.in_flight = false;
+            // Without NetworkManager the section stays hidden.
+            v.list = result.unwrap_or_default();
+        }
+        cx.notify(view);
+    });
+}
+
+/// Connects a VPN that is off, or disconnects one that is on or connecting;
+/// connecting remembers it for `network vpn up`. Runs from a click, so the
+/// panel's `view` is captured at render time: `Window::current_view` only
+/// answers while a view renders and panics in an event handler.
+fn switch_vpn(vpns: &Rc<RefCell<Vpns>>, vpn: &VpnInfo, view: gpui::EntityId, cx: &mut App) {
+    let uuid = vpn.uuid.clone();
+    {
+        let mut v = vpns.borrow_mut();
+        if !v.busy.insert(uuid.clone()) {
+            return;
+        }
+        v.error = None;
+    }
+    let up = !(vpn.active || vpn.connecting);
+    if up {
+        let name = vpn.name.clone();
+        update_config(cx, move |c| c.network.last_vpn = Some(name));
+    }
+    // Show "Connecting…" on the row right away.
+    cx.notify(view);
+    let vpns = vpns.clone();
+    let id = uuid.clone();
+    nm_work(cx, move |nm| nm_admin::vpn_set(nm, &id, up), move |result, cx| {
+        {
+            let mut v = vpns.borrow_mut();
+            v.busy.remove(&uuid);
+            // Read again at once: the profile is now connecting or off.
+            v.read = None;
+            if let Err(e) = result {
+                v.error = Some((uuid, format!("{e:#}")));
+            }
+        }
+        cx.notify(view);
+    });
+}
+
+/// What a VPN's plugin is called on its row.
+fn vpn_kind_label(kind: &str) -> &str {
+    match kind {
+        "wireguard" => "WireGuard",
+        "openvpn" => "OpenVPN",
+        other => other,
+    }
+}
+
+fn vpn_row(i: usize, vpn: &VpnInfo, vpns: &Rc<RefCell<Vpns>>, view: gpui::EntityId, palette: &MandaraPalette) -> AnyElement {
+    let accent = readable(palette.primary, palette);
+    let hover = wash(WASH_SOFT, palette);
+    let (busy, error) = {
+        let v = vpns.borrow();
+        (v.busy.contains(&vpn.uuid), v.error.as_ref().filter(|(u, _)| *u == vpn.uuid).map(|(_, e)| e.clone()))
+    };
+    let status: SharedString = match (&error, vpn.active, vpn.connecting || busy) {
+        (Some(e), _, _) => e.clone().into(),
+        (None, true, _) => t("Connected").into(),
+        (None, false, true) => t("Connecting…").into(),
+        (None, false, false) => t("Off").into(),
+    };
+    let on = vpn.active || vpn.connecting;
+    let (vpn, vpns) = (vpn.clone(), vpns.clone());
+    div()
+        .id(("vpn", i))
+        .h(px(ROW_H))
+        .px(px(ROW_PAD_X_PX))
+        .rounded(px(crate::style::radius(ROW_RADIUS_PX)))
+        .row()
+        .items_center()
+        .gap(px(ROW_GAP_PX))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover.hsla()))
+        .child(div().w(px(ROW_BARS_W_PX)).flex().justify_center().child(icon("shield", VPN_ICON_PX, if vpn.active { accent } else { palette.on_surface_variant })))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).truncate().child(vpn.name.clone()))
+                .child(
+                    div()
+                        .text_size(px(text::LABEL))
+                        .text_color(if error.is_some() { palette.urgent_coral.hsla() } else { palette.on_surface_variant.hsla() })
+                        .truncate()
+                        .child(format!("{} · {status}", vpn_kind_label(&vpn.kind))),
+                ),
+        )
+        .child(panel_fx::switch(on, palette))
+        .on_click(move |_, _, cx| switch_vpn(&vpns, &vpn, view, cx))
+        .into_any_element()
+}
+
+// ── Views ────────────────────────────────────────────────────────────────
+
+fn subtitle(state: &NetworkState) -> &'static str {
+    match state.connectivity {
+        Connectivity::Wifi => t("Connected · Wi-Fi"),
+        Connectivity::Ethernet => t("Connected · Wired"),
+        Connectivity::Connecting => t("Connecting…"),
+        Connectivity::Disconnected if !state.wifi_enabled => t("Wi-Fi is off"),
+        Connectivity::Disconnected => t("Not connected"),
+    }
+}
+
+fn hero(state: &NetworkState, rates: &mut Rates, palette: &MandaraPalette, radius: f32) -> AnyElement {
+    let accent = readable(palette.primary, palette);
+    let connected = matches!(state.connectivity, Connectivity::Wifi | Connectivity::Ethernet);
+    let tone = |c: mandara_theme::Color, l: f32, (share, cap): (f32, f32)| c.with_lightness(l).with_chroma((c.chroma() * share).min(cap));
+    let (bg_a, bg_b) = if palette.is_dark {
+        (tone(palette.primary, HERO_DARK_L.0, HERO_DARK_CHROMA.0), tone(palette.tertiary, HERO_DARK_L.1, HERO_DARK_CHROMA.1))
+    } else {
+        (tone(palette.primary, HERO_LIGHT_L.0, HERO_LIGHT_CHROMA.0), tone(palette.tertiary, HERO_LIGHT_L.1, HERO_LIGHT_CHROMA.1))
+    };
+    let active_ap = state.access_points.iter().find(|a| a.active);
+    let (title, detail): (SharedString, SharedString) = match state.connectivity {
+        Connectivity::Wifi => (
+            state.primary.clone().into(),
+            match active_ap {
+                Some(ap) => format!("{} · {} · {}%", if ap.secured { t("Secured") } else { t("Open network") }, band(ap), state.strength).into(),
+                None => format!("Wi-Fi · {}%", state.strength).into(),
+            },
+        ),
+        Connectivity::Ethernet => (state.primary.clone().into(), t("Wired connection").into()),
+        Connectivity::Connecting => (t("Connecting…").into(), state.primary.clone().into()),
+        Connectivity::Disconnected if !state.wifi_enabled => (t("Wi-Fi is off").into(), t("Turn it on to see nearby networks").into()),
+        Connectivity::Disconnected => (t("Not connected").into(), t("Pick a network below").into()),
+    };
+    // VPNs and the hotspot ride along on the detail line.
+    let detail: SharedString = match (state.vpns.is_empty(), state.hotspot) {
+        (true, false) => detail,
+        (vpn_off, hotspot) => {
+            let mut parts = vec![detail.to_string()];
+            if !vpn_off {
+                parts.push(tf("VPN {name}", &[("name", &state.vpns.join(", "))]));
+            }
+            if hotspot {
+                parts.push(t("Hotspot on").into());
+            }
+            parts.join(" · ").into()
+        }
+    };
+    let glyph = div()
+        .size(px(HERO_GLYPH_PX))
+        .flex_none()
+        .rounded_full()
+        .bg(if connected {
+            oklab_gradient(ANGLE_DIAGONAL_DEG, palette.primary, partner(palette.primary).with_lightness(palette.primary.lightness()))
+        } else {
+            oklab_gradient(ANGLE_DIAGONAL_DEG, palette.on_surface.with_alpha(HERO_IDLE_WASH.0), palette.on_surface.with_alpha(HERO_IDLE_WASH.1))
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(status_icon(state), HERO_ICON_PX, if connected { palette.on_primary } else { palette.on_surface_variant }));
+    let trailing: Option<AnyElement> = match state.connectivity {
+        Connectivity::Wifi => Some(pill_button("net-disconnect", None, t("Disconnect"), accent, palette, |_, cx| send(cx, NetworkCommand::Disconnect)).into_any_element()),
+        Connectivity::Disconnected if !state.wifi_enabled && state.wifi_hardware => {
+            Some(pill_button("net-on", Some("wifi-4"), t("Turn on"), accent, palette, |_, cx| send(cx, NetworkCommand::SetWifi(true))).into_any_element())
+        }
+        _ => None,
+    };
+    let show_rates = connected && rates.last.is_some();
+    let (down, up) = if show_rates {
+        // Formatted only when the whole-byte rate changes.
+        let (d, u) = (rates.down as u64, rates.up as u64);
+        (rates.down_text.get(d, rate), rates.up_text.get(u, rate))
+    } else {
+        Default::default()
+    };
+    div()
+        .h(px(HERO_H))
+        .rounded(px(radius))
+        .bg(oklab_gradient(HERO_ANGLE_DEG, bg_a, bg_b))
+        .shadow(panel_fx::rim(palette))
+        .px(px(HERO_PAD_X_PX))
+        .row()
+        .items_center()
+        .gap(px(HERO_GAP_PX))
+        .child(glyph)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(HERO_LINE_GAP_PX))
+                .child(div().text_size(px(HERO_TITLE_PX)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                .child(div().text_size(px(text::BODY_S)).text_color(palette.on_surface_variant.hsla()).truncate().child(detail))
+                .when(show_rates, |el| {
+                    el.child(
+                        div()
+                            .mt(px(RATES_TOP_PX))
+                            .row()
+                            .gap(px(RATES_GAP_PX))
+                            .font_features(tabular_nums())
+                            .text_size(px(text::LABEL))
+                            .text_color(palette.on_surface_variant.hsla())
+                            .child(div().row().items_center().gap(px(RATE_ARROW_GAP_PX)).child(div().text_color(accent.hsla()).child("↓")).child(down))
+                            .child(div().row().items_center().gap(px(RATE_ARROW_GAP_PX)).child(div().text_color(readable(palette.tertiary, palette).hsla()).child("↑")).child(up)),
+                    )
+                }),
+        )
+        .when_some(trailing, |el, t| el.child(t))
+        .into_any_element()
+}
+
+fn ap_row(i: usize, ap: &AccessPoint, palette: &MandaraPalette) -> AnyElement {
+    let accent = readable(palette.primary, palette);
+    let ssid = ap.ssid.clone();
+    let hover = wash(WASH_SOFT, palette);
+    div()
+        .id(("ap", i))
+        .h(px(ROW_H))
+        .px(px(ROW_PAD_X_PX))
+        .rounded(px(crate::style::radius(ROW_RADIUS_PX)))
+        .row()
+        .items_center()
+        .gap(px(ROW_GAP_PX))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover.hsla()))
+        .child(div().w(px(ROW_BARS_W_PX)).flex().justify_center().child(signal_bars(ap.strength, accent, palette)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(text::BODY)).font_weight(FontWeight::MEDIUM).truncate().child(ap.ssid.clone()))
+                .child(
+                    div()
+                        .row()
+                        .items_center()
+                        .gap(px(ROW_DETAIL_GAP_PX))
+                        .text_size(px(text::LABEL))
+                        .text_color(palette.on_surface_variant.hsla())
+                        .when(ap.secured, |el| el.child(icon("lock", LOCK_ICON_PX, palette.on_surface_variant)))
+                        .child(crate::bidi::paragraph(format!("{} · {}", if ap.secured { t("Secured") } else { t("Open network") }, band(ap)))),
+                ),
+        )
+        .child(div().text_size(px(text::LABEL)).font_weight(FontWeight::SEMIBOLD).text_color(accent.hsla()).child(t("Connect")))
+        .on_click(move |_, _, cx| send(cx, NetworkCommand::Connect { ssid: ssid.clone(), password: None }))
+        .into_any_element()
+}
+
+fn panel_view(p: PanelCx, size_cell: Rc<Cell<gpui::Size<gpui::Pixels>>>) -> impl Fn(&MandaraPalette, &mut gpui::Window, &mut App) -> AnyElement {
+    let rates = Rc::new(RefCell::new(Rates::default()));
+    let vpns = Rc::new(RefCell::new(Vpns::default()));
+    move |palette, window, cx| {
+        let shape = PanelShape::of(cx);
+        // Borrow this frame's hub state instead of cloning its lists.
+        let hub = hub(cx);
+        if p.progress() > 0.0 {
+            sample_rates(&rates, window, cx);
+            let connected = hub.read(cx).network.vpns.clone();
+            load_vpns(&vpns, &connected, window, cx);
+            redraw_in(RATE_EVERY, window, cx);
+        }
+        let state = &hub.read(cx).network;
+        let plugins = &crate::state::config(cx).read(cx).snapshot().plugins;
+        let limit: i64 = plugins.setting(ID, "networks_shown", DEFAULT_NETWORKS_SHOWN);
+        let limit = limit.clamp(NETWORKS_SHOWN_RANGE.0, NETWORKS_SHOWN_RANGE.1) as usize;
+        let vpn_limit: i64 = plugins.setting(ID, "vpns_shown", DEFAULT_VPNS_SHOWN);
+        let vpn_limit = vpn_limit.clamp(VPNS_SHOWN_RANGE.0, VPNS_SHOWN_RANGE.1) as usize;
+        let vpn_rows = vpns.borrow().list.len().min(vpn_limit);
+        let vpn_block = if vpn_rows > 0 { GAP + SECTION_H_PX + LIST_LABEL_GAP_PX + vpn_rows as f32 * ROW_H } else { 0.0 };
+        let others: Vec<&AccessPoint> = state.access_points.iter().filter(|a| !a.active).take(limit).collect();
+        let list_h = if !state.wifi_enabled { 0.0 } else if others.is_empty() { EMPTY_LIST_H } else { others.len() as f32 * ROW_H };
+        let list_block = if state.wifi_enabled { GAP + SECTION_H_PX + LIST_LABEL_GAP_PX + list_h } else { 0.0 };
+        size_cell.set(size(px(PANEL_W), px(PAD * 2.0 + HEADER_H + GAP + HERO_H + vpn_block + list_block)));
+        let accent = readable(palette.primary, palette);
+        let controls = div()
+            .row()
+            .items_center()
+            .gap(px(CONTROLS_GAP_PX))
+            .when(state.wifi_enabled, |el| el.child(icon_button("net-scan", "refresh", SCAN_BUTTON_PX, palette.on_surface_variant, None, |_, cx| send(cx, NetworkCommand::Scan))))
+            .when(state.wifi_hardware || state.wifi_enabled, |el| {
+                el.child(div().id("net-wifi-switch").cursor_pointer().child(panel_fx::switch(state.wifi_enabled, palette)).on_click({
+                    let on = state.wifi_enabled;
+                    move |_, _, cx| send(cx, NetworkCommand::SetWifi(!on))
+                }))
+            });
+        let mut col = div()
+            .size_full()
+            .p(px(PAD))
+            .flex()
+            .flex_col()
+            .child(reveal(&p, 0, header(status_icon(state), accent, t("Network"), subtitle(state), palette, Some(controls.into_any_element()))))
+            .child(div().h(px(GAP)))
+            .child(reveal(&p, 1, hero(state, &mut rates.borrow_mut(), palette, shape.inner(PAD))));
+        if vpn_rows > 0 {
+            let view = window.current_view();
+            let rows: Vec<AnyElement> = vpns.borrow().list.iter().take(vpn_rows).enumerate().map(|(i, v)| vpn_row(i, v, &vpns, view, palette)).collect();
+            col = col.child(div().h(px(GAP))).child(reveal(
+                &p,
+                2,
+                div().flex().flex_col().gap(px(LIST_LABEL_GAP_PX)).child(section(t("VPN"), palette, None)).child(div().flex().flex_col().children(rows)),
+            ));
+        }
+        if state.wifi_enabled {
+            let count = state.access_points.iter().filter(|a| !a.active).count();
+            let list = if others.is_empty() {
+                empty_state("wifi-0", t("No networks found"), t("Rescan or move closer to an access point"), list_h, palette).into_any_element()
+            } else {
+                div().flex().flex_col().children(others.iter().enumerate().map(|(i, ap)| ap_row(i, ap, palette))).into_any_element()
+            };
+            col = col.child(div().h(px(GAP))).child(reveal(
+                &p,
+                3,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(LIST_LABEL_GAP_PX))
+                    .child(section(
+                        t("NETWORKS"),
+                        palette,
+                        (count > 0).then(|| div().text_size(px(text::LABEL)).font_features(tabular_nums()).text_color(palette.on_surface_variant.hsla()).child(count.to_string()).into_any_element()),
+                    ))
+                    .child(list),
+            ));
+        }
+        col.into_any_element()
+    }
+}
+
+// ── Bar item: the glyph, or a chip with the name and / or the signal ─────
+
+/// The bar item's look (`bar_style`, `bar_width`), resolved once per
+/// config snapshot.
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct BarLook {
+    style: NetworkBar,
+    width: f32,
+}
+
+impl ConfigSettings for BarLook {
+    type Scope = ();
+
+    fn resolve(config: &ShellConfig, _: Lang, _: ()) -> Self {
+        let p = &config.plugins;
+        let w = p.setting(ID, "bar_width", NETWORK_BAR_WIDTH).clamp(NETWORK_BAR_WIDTH_RANGE.0, NETWORK_BAR_WIDTH_RANGE.1);
+        Self { style: NetworkBar::parse(p.setting_str(ID, "bar_style")), width: w as f32 }
+    }
+}
+
+thread_local! {
+    static BAR_LOOK: RefCell<SettingsCache<BarLook>> = const { RefCell::new(SettingsCache::new()) };
+}
+
+fn bar_look(config: &Arc<ShellConfig>) -> BarLook {
+    *BAR_LOOK.with(|l| l.borrow_mut().get(config, mandara_i18n::language(), ()))
+}
+
+/// What a chip calls the connection: its name, or the state it is in.
+fn bar_name(state: &NetworkState) -> &str {
+    let named = |fallback: &'static str| if state.primary.trim().is_empty() { fallback } else { state.primary.trim() };
+    match state.connectivity {
+        Connectivity::Wifi => named(t("Wi-Fi")),
+        Connectivity::Ethernet => named(t("Wired")),
+        Connectivity::Connecting => t("Connecting…"),
+        Connectivity::Disconnected if !state.wifi_enabled => t("Wi-Fi is off"),
+        Connectivity::Disconnected => t("Offline"),
+    }
+}
+
+fn bar_view(name: &RefCell<bar_chip::TextSlot>, palette: &MandaraPalette, cx: &App) -> AnyElement {
+    let hub = hub(cx);
+    let state = &hub.read(cx).network;
+    let offline = state.connectivity == Connectivity::Disconnected;
+    let color = if offline { palette.on_surface_variant.with_alpha(BAR_OFFLINE_ALPHA) } else { palette.on_surface };
+    let glyph = || icon(status_icon(state), crate::style::bar_icon(BAR_ICON_PX), color);
+    let look = bar_look(&crate::state::config(cx).read(cx).snapshot());
+    // A side bar has no room for text: the classic glyph there.
+    if look.style == NetworkBar::Icon || crate::bar::vertical(cx) {
+        return div().flex().items_center().child(glyph()).into_any_element();
+    }
+    let wifi = state.connectivity == Connectivity::Wifi;
+    let label = name.borrow_mut().get(bar_name(state));
+    let ink = if offline { palette.on_surface_variant } else { palette.on_surface };
+    // Tabular figures only on the percentage: on names they space out
+    // hyphens and letters ("Wi-Fi").
+    bar_chip::text_row(bar_chip::GLYPH_GAP_PX)
+        .map(|el| match (look.style, wifi) {
+            // Bars read left to right in every language.
+            (NetworkBar::Signal, true) => el.child(div().ltr_row().child(signal_bars(state.strength, ink, palette))),
+            _ => el.child(glyph()),
+        })
+        // Without Wi-Fi the Signal look names the link or its state instead.
+        .when(look.style.name() || !wifi, |el| el.child(bar_chip::label(label, look.width, ink)))
+        .when(look.style.strength() && wifi, |el| {
+            el.child(div().w(px(BAR_STRENGTH_W_PX)).flex_none().font_features(tabular_nums()).text_color(palette.on_surface_variant.hsla()).child(percent_text(f32::from(state.strength) / PERCENT)))
+        })
+        .into_any_element()
+}
+
+pub fn register(r: &mut PluginRegistry) {
+    r.register(PluginManifest::builtin(ID, tk("Network"), tk("Wi-Fi and wired connectivity"), Some(Zone::Right)), |window, cx, panel_cx| {
+        let name = RefCell::new(bar_chip::TextSlot::default());
+        let bar = domain_view(Domains::NETWORK, None, move |palette, _, cx| bar_view(&name, palette, cx), window, cx);
+        let size_cell = Rc::new(Cell::new(size(px(PANEL_W), px(INITIAL_PANEL_H))));
+        let panel = domain_view(Domains::NETWORK, None, panel_view(panel_cx.clone(), size_cell.clone()), window, cx);
+        PluginInstance {
+            bar: Some(bar),
+            panel: Some(PanelSpec { view: panel, size: size_cell }),
+            on_secondary_click: Some(Rc::new(|_, cx| {
+                let on = hub(cx).read(cx).network.wifi_enabled;
+                send(cx, NetworkCommand::SetWifi(!on));
+            })),
+            ..PluginInstance::empty()
+        }
+    });
+
+    r.command(ID, CommandSpec::new("network status", tk("Connectivity, Wi-Fi radio and signal"), |_, cx| {
+        let s = &hub(cx).read(cx).network;
+        Ok(json!({ "connectivity": s.connectivity, "primary": s.primary, "wifi_enabled": s.wifi_enabled, "strength": s.strength, "interface": default_iface() }))
+    }));
+    r.command(ID, CommandSpec::new("network wifi list", tk("Nearby Wi-Fi networks"), |_, cx| Ok(json(&hub(cx).read(cx).network.access_points))));
+    r.command(
+        ID,
+        CommandSpec::new_output("network wifi power", tk("Turn the Wi-Fi radio on or off"), |a, cx| request(cx, NetworkCommand::SetWifi(a.bool(0)?)))
+            .arg(ArgSpec::required("state", ArgKind::Bool, tk("on / off")))
+            .example("network wifi power off"),
+    );
+    r.command(ID, CommandSpec::new_output("network wifi scan", tk("Rescan for networks"), |_, cx| request(cx, NetworkCommand::Scan)));
+    r.command(ID, CommandSpec::new_output("network wifi disconnect", tk("Disconnect Wi-Fi"), |_, cx| request(cx, NetworkCommand::Disconnect)));
+    r.command(
+        ID,
+        CommandSpec::new_output("network wifi connect", tk("Connect to a network (saved profile, or with a password)"), |a, cx| {
+            let ssid = a.str(0)?.to_string();
+            let password = a.get(1).map(str::to_string);
+            request(cx, NetworkCommand::Connect { ssid, password })
+        })
+        .arg(ArgSpec::required("ssid", ArgKind::String, tk("network name (quote if it has spaces)")))
+        .arg(ArgSpec::optional("password", ArgKind::String, tk("WPA passphrase for new networks")))
+        .example("network wifi connect Home-5G"),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bands_and_rates() {
+        let ap = |f| AccessPoint { ssid: "x".into(), strength: 50, secured: true, active: false, frequency_mhz: f };
+        assert_eq!(band(&ap(2412)), "2.4 GHz");
+        assert_eq!(band(&ap(5180)), "5 GHz");
+        assert_eq!(band(&ap(5955)), "6 GHz");
+        let mut r = Rates::default();
+        let t0 = Instant::now();
+        r.apply((Some("wlan0".into()), Some((1000, 500))), t0);
+        r.apply((Some("wlan0".into()), Some((3000, 1500))), t0 + Duration::from_secs(2));
+        assert_eq!((r.down, r.up), (1000.0, 500.0));
+        assert!(!r.due(), "a fresh sample is not retaken");
+        assert_eq!(r.down_text.get(r.down as u64, rate).as_ref(), rate(&1000).as_str());
+    }
+
+    #[test]
+    fn chips_name_the_connection_or_its_state() {
+        let mut s = NetworkState { connectivity: Connectivity::Wifi, primary: "Home-5G".into(), wifi_enabled: true, strength: 72, ..Default::default() };
+        assert_eq!(bar_name(&s), "Home-5G");
+        s.primary = " ".into();
+        assert_eq!(bar_name(&s), t("Wi-Fi"));
+        s.connectivity = Connectivity::Ethernet;
+        assert_eq!(bar_name(&s), t("Wired"));
+        s.connectivity = Connectivity::Disconnected;
+        assert_eq!(bar_name(&s), t("Offline"));
+        s.wifi_enabled = false;
+        assert_eq!(bar_name(&s), t("Wi-Fi is off"));
+    }
+
+    #[test]
+    fn the_bar_keeps_its_glyph_until_a_chip_is_picked() {
+        let l = bar_look(&Arc::new(ShellConfig::default()));
+        assert_eq!(l, BarLook { style: NetworkBar::Icon, width: NETWORK_BAR_WIDTH as f32 });
+        let mut c = ShellConfig::default();
+        c.plugins.settings.insert(ID.into(), toml::from_str("bar_style = \"both\"\nbar_width = 1").unwrap());
+        assert_eq!(bar_look(&Arc::new(c)), BarLook { style: NetworkBar::Both, width: NETWORK_BAR_WIDTH_RANGE.0 as f32 });
+    }
+}

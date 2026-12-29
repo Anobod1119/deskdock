@@ -1,0 +1,118 @@
+# Component versions and content hashes — maintained by `cargo xtask bump`.
+# A component whose current hash differs from the one recorded here has
+# changed since its last release and gets its version bumped.
+
+[mandara-agent]
+kind = "binary"
+version = "0.67.0"
+hash = "dfa3313d268c79b35f4940eed39e79e9"
+
+[mandara-app]
+kind = "binary"
+version = "0.72.1"
+hash = "203e0a0b6a726b6f05cd5be76f4f566f"
+
+[mandara-av1]
+kind = "library"
+version = "0.65.0"
+hash = "91530cb60bdc6da9dff993d5b085de28"
+
+[mandara-boot-look]
+kind = "binary"
+version = "0.67.0"
+hash = "56eaad39c9f82dcca36aacb955a9d8a4"
+
+[mandara-compositor]
+kind = "library"
+version = "0.64.0"
+hash = "0b38c42e9295a116c2127f5eecc6e22d"
+
+[mandara-config]
+kind = "library"
+version = "0.65.0"
+hash = "f432fa19e748ab270e893c59f6c23f85"
+
+[mandara-core]
+kind = "library"
+version = "0.24.0"
+hash = "0c11fb2a946fe46ff5c90120aa956ae8"
+
+[mandara-delta]
+kind = "tool"
+version = "0.8.0"
+hash = "4703a5293bd818d2dd59da9ee102bd1a"
+
+[mandara-greeter]
+kind = "library"
+version = "0.69.1"
+hash = "fd0bb743d2bc253986e2caaf04d5e969"
+
+[mandara-i18n]
+kind = "library"
+version = "0.64.0"
+hash = "030723db2a526c35c65c5c86c0147df1"
+
+[mandara-install]
+kind = "library"
+version = "0.59.0"
+hash = "a7936bb61661e40e967425acd287c28a"
+
+[mandara-media]
+kind = "library"
+version = "0.3.4"
+hash = "d47c75161be72be088781ccd159fabbb"
+
+[mandara-plugins]
+kind = "library"
+version = "0.65.0"
+hash = "b4a50df264f64d28de62f1280c452068"
+
+[mandara-services]
+kind = "library"
+version = "0.68.0"
+hash = "62c59d83a6ad0a32664f708f970dc53e"
+
+[mandara-studio]
+kind = "library"
+version = "0.71.1"
+hash = "4a452f8d6dd8b188dd90e0c5e7bdd916"
+
+[mandara-theme]
+kind = "library"
+version = "0.14.0"
+hash = "155d2a7c45bb26f809fc40e816016a48"
+
+[mandara-ui]
+kind = "library"
+version = "0.69.1"
+hash = "74d62139bd84706325c6fe639102e34d"
+
+[mandara-version]
+kind = "library"
+version = "0.6.0"
+hash = "b024f21aa6ed69417b35b11e5efc4d50"
+
+[mandara-wallgen]
+kind = "binary"
+version = "0.63.0"
+hash = "ebeb3ad88d12ee3218e918d986a6530e"
+
+[mandara-wallgen-model]
+kind = "library"
+version = "0.65.0"
+hash = "e4a30f4312f364142f63ea1c3e9e8176"
+
+[mandara-webp]
+kind = "library"
+version = "0.1.30"
+hash = "74ded17c10adb0a3b4aa014e9eb26788"
+
+[plugin-moon-phase]
+kind = "plugin"
+version = "0.3.15"
+hash = "eb07806577b32acb190074f738bf684b"
+
+[xtask]
+kind = "tool"
+version = "0.67.0"
+hash = "205a9be80ae08dfc592b0ea1cc14d700"

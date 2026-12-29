@@ -1,0 +1,56 @@
+[package]
+name = "mandara-studio"
+description = "Mandara Studio: the live settings and design app (org.mandara.studio)"
+version = "0.71.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+gpui.workspace = true
+mandara-core.workspace = true
+mandara-theme.workspace = true
+mandara-config.workspace = true
+mandara-i18n.workspace = true
+mandara-plugins.workspace = true
+mandara-ui.workspace = true
+mandara-greeter.workspace = true
+serde.workspace = true
+# The wallpaper generator's previews (Studio → Wallpaper → Generator).
+mandara-wallgen-model.workspace = true
+image.workspace = true
+smallvec.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+rustix.workspace = true
+mandara-compositor.workspace = true
+mandara-services.workspace = true
+mandara-version.workspace = true
+toml = { workspace = true, features = ["display"] }
+ureq.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+chrono-tz = "0.10"
+dirs.workspace = true
+notify.workspace = true
+async-channel.workspace = true
+qrcodegen.workspace = true
+anyhow.workspace = true
+# The layout designer's plugin search (fuzzy, like the launcher).
+nucleo-matcher.workspace = true
+# Wipes typed passwords from memory once they are used.
+zeroize = "1"
+# Checks window and notification rule patterns as they are typed (already
+# linked through mandara-services' regex).
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# Windows whose visibility a test decides.
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+kdl.workspace = true
+# A real app without a display.
+gpui_platform.workspace = true
+
+[lints]
+workspace = true
