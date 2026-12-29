@@ -1,151 +1,188 @@
 mod clock;
 mod start_button;
+mod start_menu;
 mod system_tray;
 
-pub use clock::Clock;
-pub use start_button::StartButton;
-pub use system_tray::SystemTray;
-
 use crate::theme::Theme;
-use egui::{CentralPanel, Context, Frame, Rounding, Stroke, Vec2, ViewportCommand};
+use crate::win32;
+use egui::{Area, CentralPanel, Context, Frame, Id, Order, Rounding, Stroke, Vec2};
 
-const HEIGHT: f32 = 48.0;
-const PADDING: f32 = 4.0;
-const RADIUS: f32 = 8.0;
+const BAR_H:    f32 = 52.0;
+const MARGIN:   f32 = 6.0;
+const PILL_MAX: f32 = 960.0;   // 更宽的 pill
+const RADIUS:   f32 = 10.0;
+const MENU_W:   f32 = 640.0;
+const MENU_H:   f32 = 500.0;
 
 pub struct Taskbar {
-    theme: Theme,
-    clock: Clock,
-    start_button: StartButton,
-    tray: SystemTray,
+    theme:      Theme,
     start_open: bool,
-    positioned: bool,
+    hwnd:       Option<*mut std::ffi::c_void>,
+    sw:         f32,
+    sh:         f32,
+    initialized:bool,
 }
+
+unsafe impl Send for Taskbar {}
+unsafe impl Sync for Taskbar {}
 
 impl Taskbar {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             theme: Theme::dark(),
-            clock: Clock::default(),
-            start_button: StartButton::default(),
-            tray: SystemTray::default(),
             start_open: false,
-            positioned: false,
+            hwnd: None,
+            sw: 0.0,
+            sh: 0.0,
+            initialized: false,
         }
     }
 }
 
 impl eframe::App for Taskbar {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // 每秒刷新时钟
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
-        // 第一帧：把窗口调整为屏幕底部窄带
-        if !self.positioned {
-            let screen = ctx.screen_rect();
-            let win_w = screen.width();
-            let win_h = HEIGHT + PADDING * 2.0;
-            let win_x = 0.0_f32;
-            let win_y = screen.height() - win_h;
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(win_w, win_h)));
-            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(win_x, win_y)));
-            self.positioned = true;
+        // 从 egui 读真实逻辑像素（winit 已处理 DPI）
+        let screen = ctx.screen_rect();
+        self.sw = screen.width();
+        self.sh = screen.height();
+        let sw  = self.sw;
+        let sh  = self.sh;
+        let ppp = ctx.pixels_per_point();
+
+        // 初始化一次
+        if !self.initialized && sw > 100.0 {
+            if let Some(h) = win32::find_window("DeskDock Shell") {
+                self.hwnd = Some(h);
+                win32::force_topmost(h);
+                set_hit(h, false, sw, sh, ppp);
+            }
+            self.initialized = true;
+        }
+
+        // 每帧保持置顶
+        if let Some(h) = self.hwnd {
+            win32::force_topmost(h);
         }
 
         let t = &self.theme;
 
+        // 任务栏 pill
+        let pill_w = sw.min(PILL_MAX);
+        let pill_x = (sw - pill_w) / 2.0;
+        let pill_y = sh - BAR_H - MARGIN;
+        let pill   = egui::Rect::from_min_size(
+            egui::pos2(pill_x, pill_y),
+            Vec2::new(pill_w, BAR_H),
+        );
+
         CentralPanel::default()
             .frame(Frame::none())
             .show(ctx, |ui| {
-                let available = ui.available_size();
-
-                // 居中任务栏 pill
-                let pill_w = available.x.min(800.0);
-                let pill_x = (available.x - pill_w) / 2.0;
-                let pill_y = PADDING;
-                let pill_rect = egui::Rect::from_min_size(
-                    egui::pos2(pill_x, pill_y),
-                    Vec2::new(pill_w, HEIGHT),
-                );
 
                 // Mica 半透明背景
                 ui.painter().rect(
-                    pill_rect,
-                    Rounding::same(RADIUS),
+                    pill, Rounding::same(RADIUS),
                     t.taskbar_bg,
                     Stroke::new(1.0_f32, t.taskbar_border),
                 );
 
-                let inner = pill_rect.shrink(8.0);
+                let inner = pill.shrink(8.0);
 
-                // 开始按钮（左）
-                let start_resp = self.start_button.show(ui, inner.left_center(), t);
-                if start_resp.clicked() {
+                // ── 开始按钮（左）──
+                let sr = start_button::show(ui, inner.left_center(), t);
+                if sr.clicked() {
                     self.start_open = !self.start_open;
+                    if let Some(h) = self.hwnd {
+                        set_hit(h, self.start_open, sw, sh, ppp);
+                    }
                 }
 
-                // 居中钉住图标行
-                let icons: &[&str] = &["🗂", "🌐", "✉", "🎵"];
-                let icon_size = 32.0_f32;
-                let gap = 4.0_f32;
-                let total_w = icons.len() as f32 * (icon_size + gap) - gap;
-                let mut ix = pill_rect.center().x - total_w / 2.0;
-                for label in icons {
+                // ── 右侧：托盘 + 时钟 ──
+                let right  = inner.right_center();
+                let tray_w = system_tray::show(ui, right, t);
+                clock::show(ui, egui::pos2(right.x - tray_w - 12.0, right.y), t);
+
+                // ── 居中图标行 ──
+                // 避开左侧开始按钮(~50px)和右侧托盘+时钟(~140px)
+                let left_edge  = pill_x + 56.0;
+                let right_edge = right.x - tray_w - 100.0;
+                let center_x   = (left_edge + right_edge) / 2.0;
+
+                let icons   = ["🗂", "🌐", "✉", "🎵", "⚙"];
+                let icon_sz = 36.0_f32;
+                let gap     = 10.0_f32;
+                let total   = icons.len() as f32 * (icon_sz + gap) - gap;
+                let start_x = center_x - total / 2.0;
+
+                for (i, label) in icons.iter().enumerate() {
                     let r = egui::Rect::from_min_size(
-                        egui::pos2(ix, inner.top()),
-                        Vec2::splat(icon_size),
+                        egui::pos2(
+                            start_x + i as f32 * (icon_sz + gap),
+                            inner.center().y - icon_sz / 2.0,
+                        ),
+                        Vec2::splat(icon_sz),
                     );
                     let resp = ui.allocate_rect(r, egui::Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, Rounding::same(4.0), t.icon_hover_bg);
+                        ui.painter().rect_filled(r, Rounding::same(6.0), t.icon_hover_bg);
                     }
                     ui.painter().text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
+                        r.center(), egui::Align2::CENTER_CENTER,
                         *label,
-                        egui::FontId::proportional(20.0),
+                        egui::FontId::proportional(22.0),
                         t.icon_fg,
                     );
-                    ix += icon_size + gap;
                 }
 
-                // 右侧：托盘 + 时钟
-                let tray_w = self.tray.show(ui, inner.right_center(), t);
-                self.clock.show(
-                    ui,
-                    egui::pos2(inner.right() - tray_w - 8.0, inner.center().y),
-                    t,
-                );
-
-                // 开始菜单弹出层
+                // 点击空白关闭开始菜单
                 if self.start_open {
-                    show_start_menu(ui, pill_rect, t);
+                    let close = ui.allocate_rect(
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(sw, sh)),
+                        egui::Sense::click(),
+                    );
+                    if close.clicked() {
+                        self.start_open = false;
+                        if let Some(h) = self.hwnd {
+                            set_hit(h, false, sw, sh, ppp);
+                        }
+                    }
                 }
             });
+
+        // ── 开始菜单浮层 ──
+        if self.start_open {
+            let mx = sw / 2.0 - MENU_W / 2.0;
+            let my = pill_y - MENU_H - 8.0;
+            Area::new(Id::new("start_menu"))
+                .order(Order::Foreground)
+                .fixed_pos(egui::pos2(mx, my))
+                .show(ctx, |ui| {
+                    start_menu::show(ui, MENU_W, MENU_H, t);
+                });
+        }
     }
 }
 
-fn show_start_menu(ui: &mut egui::Ui, taskbar: egui::Rect, t: &Theme) {
-    let (w, h) = (640.0_f32, 480.0_f32);
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(taskbar.center().x - w / 2.0, taskbar.top() - h - 8.0),
-        Vec2::new(w, h),
-    );
-    ui.painter().rect(
-        rect,
-        Rounding::same(12.0),
-        t.taskbar_bg,
-        Stroke::new(1.0_f32, t.taskbar_border),
-    );
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "开始菜单 — 开发中",
-        egui::FontId::proportional(20.0),
-        t.icon_fg,
-    );
+fn set_hit(hwnd: *mut std::ffi::c_void, menu_open: bool, sw: f32, sh: f32, ppp: f32) {
+    let p = |v: f32| (v * ppp) as i32;
+
+    let pill_w = sw.min(PILL_MAX);
+    let pill_x = (sw - pill_w) / 2.0;
+    let pill_y = sh - BAR_H - MARGIN;
+
+    let mut rects = vec![(p(pill_x), p(pill_y), p(pill_x + pill_w), p(sh))];
+
+    if menu_open {
+        let mx = sw / 2.0 - MENU_W / 2.0;
+        let my = pill_y - MENU_H - 8.0;
+        rects.push((p(mx - 8.0), p(my - 8.0), p(mx + MENU_W + 8.0), p(pill_y)));
+    }
+
+    win32::set_hit_regions(hwnd, &rects);
 }

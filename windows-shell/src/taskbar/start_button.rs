@@ -1,42 +1,30 @@
 use crate::theme::Theme;
 use egui::{Pos2, Rect, Rounding, Sense, Ui, Vec2};
 
-/// The Windows start button (four-square logo).
-#[derive(Default)]
-pub struct StartButton;
+pub fn show(ui: &mut Ui, center: Pos2, t: &Theme) -> egui::Response {
+    let size = 38.0_f32;
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    let resp = ui.allocate_rect(rect, Sense::click());
 
-impl StartButton {
-    pub fn show(&mut self, ui: &mut Ui, pos: Pos2, t: &Theme) -> egui::Response {
-        let size = 32.0_f32;
-        let rect = Rect::from_min_size(pos - Vec2::new(0.0, size / 2.0), Vec2::splat(size));
-        let resp = ui.allocate_rect(rect, Sense::click());
+    if resp.hovered() || resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(rect, Rounding::same(8.0), t.icon_hover_bg);
+    }
 
-        let bg = if resp.hovered() || resp.clicked() {
-            t.start_btn_hover
-        } else {
-            t.start_btn_bg
-        };
-        if bg != egui::Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
-        }
-
-        // Four-square Windows logo.
-        let q = rect.shrink(6.0);
-        let (qs, gap) = (q.size() / 2.0 - Vec2::new(1.0, 1.0), 2.0);
-        let origins = [
-            q.left_top(),
-            egui::pos2(q.left() + qs.x + gap, q.top()),
-            egui::pos2(q.left(), q.top() + qs.y + gap),
-            egui::pos2(q.left() + qs.x + gap, q.top() + qs.y + gap),
-        ];
-        for o in origins {
+    // Win 徽标四格
+    let pad = 9.0_f32;
+    let gap = 2.5_f32;
+    let q   = (size - pad * 2.0 - gap) / 2.0;
+    let tl  = rect.min + Vec2::splat(pad);
+    for row in 0..2_i32 {
+        for col in 0..2_i32 {
+            let ox = col as f32 * (q + gap);
+            let oy = row as f32 * (q + gap);
             ui.painter().rect_filled(
-                Rect::from_min_size(o, qs),
-                Rounding::same(1.0),
+                Rect::from_min_size(tl + Vec2::new(ox, oy), Vec2::splat(q)),
+                Rounding::same(1.5),
                 t.accent,
             );
         }
-
-        resp
     }
+    resp
 }

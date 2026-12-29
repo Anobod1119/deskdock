@@ -1,28 +1,22 @@
 use crate::theme::Theme;
 use egui::{FontId, Pos2, Ui};
 
-/// Live clock + date, Win11 style.
 #[derive(Default)]
 pub struct Clock;
 
-impl Clock {
-    pub fn show(&mut self, ui: &mut Ui, right: Pos2, t: &Theme) {
-        let now = chrono::Local::now();
-        let time_text = now.format("%H:%M").to_string();
-        let date_text = now.format("%Y/%m/%d").to_string();
+pub fn show(ui: &mut Ui, right: Pos2, t: &Theme) {
+    let now      = chrono::Local::now();
+    let time_str = now.format("%H:%M").to_string();
+    let date_str = now.format("%m/%d").to_string();
 
-        // Two stacked lines, right-aligned against `right.x`.
-        let mut y = right.y - 14.0;
-        for text in [time_text, date_text] {
-            let galley = ui.painter().layout_no_wrap(
-                text,
-                FontId::proportional(13.0),
-                t.clock_fg,
-            );
-            let w = galley.size().x;
-            let pos = Pos2::new(right.x - w, y);
-            ui.painter().galley(pos, galley, t.clock_fg);
-            y += 16.0;
-        }
+    for (i, (text, size)) in [(&time_str, 15.0_f32), (&date_str, 11.0_f32)].iter().enumerate() {
+        let g = ui.painter().layout_no_wrap(
+            text.to_string(),
+            FontId::proportional(*size),
+            t.clock_fg,
+        );
+        let w = g.size().x;
+        let y = right.y + (i as f32 - 0.5) * 14.0 - 1.0;
+        ui.painter().galley(Pos2::new(right.x - w, y), g, t.clock_fg);
     }
 }
