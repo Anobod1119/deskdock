@@ -1,5 +1,5 @@
 use crate::theme::Theme;
-use egui::{FontId, Pos2, Rect, Rounding, Sense, Ui, Vec2};
+use egui::{Pos2, Rect, Rounding, Sense, Ui, Vec2};
 
 /// The Windows start button (four-square logo).
 #[derive(Default)]

@@ -60,7 +60,7 @@ impl eframe::App for Taskbar {
                     pill_rect,
                     Rounding::same(RADIUS),
                     t.taskbar_bg,
-                    Stroke::new(1.0, t.taskbar_border),
+                    Stroke::new(1.0_f32, t.taskbar_border),
                 );
 
                 let inner = pill_rect.shrink(8.0);
@@ -121,7 +121,7 @@ fn show_start_menu(ui: &mut egui::Ui, taskbar: egui::Rect, t: &Theme) {
         rect,
         Rounding::same(12.0),
         t.taskbar_bg,
-        Stroke::new(1.0, t.taskbar_border),
+        Stroke::new(1.0_f32, t.taskbar_border),
     );
     ui.painter().text(
         rect.center(),
@@ -131,3 +131,4 @@ fn show_start_menu(ui: &mut egui::Ui, taskbar: egui::Rect, t: &Theme) {
         t.icon_fg,
     );
 }
+

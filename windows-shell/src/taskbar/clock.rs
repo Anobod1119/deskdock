@@ -1,12 +1,9 @@
 use crate::theme::Theme;
-use egui::{FontId, Pos2, Rect, Rounding, Sense, Ui, Vec2};
-use std::time::{SystemTime, UNIX_EPOCH};
+use egui::{FontId, Pos2, Ui};
 
 /// Live clock + date, Win11 style.
 #[derive(Default)]
-pub struct Clock {
-    _anchor: SystemTime,
-}
+pub struct Clock;
 
 impl Clock {
     pub fn show(&mut self, ui: &mut Ui, right: Pos2, t: &Theme) {
