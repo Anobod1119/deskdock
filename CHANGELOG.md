@@ -6,6 +6,14 @@ About → What's new shows it too.
 
 ## Unreleased
 
+## 0.73.0 — 2026-12-29
+
+The changes in this release, taken from its commit history.
+
+### Changes
+
+- Initial commit — Mandara Shell (Rust Wayland desktop).
+
 ## 0.72.1 — 2026-12-29
 
 The changes in this release, taken from its commit history.
