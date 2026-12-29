@@ -7,9 +7,10 @@ pub use start_button::StartButton;
 pub use system_tray::SystemTray;
 
 use crate::theme::Theme;
-use egui::{CentralPanel, Context, Frame, Rounding, Stroke, Vec2};
+use egui::{CentralPanel, Context, Frame, Rounding, Stroke, Vec2, ViewportCommand};
 
 const HEIGHT: f32 = 48.0;
+const PADDING: f32 = 4.0;
 const RADIUS: f32 = 8.0;
 
 pub struct Taskbar {
@@ -18,6 +19,7 @@ pub struct Taskbar {
     start_button: StartButton,
     tray: SystemTray,
     start_open: bool,
+    positioned: bool,
 }
 
 impl Taskbar {
@@ -28,6 +30,7 @@ impl Taskbar {
             start_button: StartButton::default(),
             tray: SystemTray::default(),
             start_open: false,
+            positioned: false,
         }
     }
 }
@@ -38,7 +41,20 @@ impl eframe::App for Taskbar {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 每秒刷新时钟
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+
+        // 第一帧：把窗口调整为屏幕底部窄带
+        if !self.positioned {
+            let screen = ctx.screen_rect();
+            let win_w = screen.width();
+            let win_h = HEIGHT + PADDING * 2.0;
+            let win_x = 0.0_f32;
+            let win_y = screen.height() - win_h;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(win_w, win_h)));
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(win_x, win_y)));
+            self.positioned = true;
+        }
 
         let t = &self.theme;
 
@@ -46,16 +62,17 @@ impl eframe::App for Taskbar {
             .frame(Frame::none())
             .show(ctx, |ui| {
                 let available = ui.available_size();
+
+                // 居中任务栏 pill
                 let pill_w = available.x.min(800.0);
-                let pill_h = HEIGHT;
                 let pill_x = (available.x - pill_w) / 2.0;
-                let pill_y = available.y - pill_h - 4.0;
+                let pill_y = PADDING;
                 let pill_rect = egui::Rect::from_min_size(
                     egui::pos2(pill_x, pill_y),
-                    Vec2::new(pill_w, pill_h),
+                    Vec2::new(pill_w, HEIGHT),
                 );
 
-                // Mica-style pill background
+                // Mica 半透明背景
                 ui.painter().rect(
                     pill_rect,
                     Rounding::same(RADIUS),
@@ -65,16 +82,14 @@ impl eframe::App for Taskbar {
 
                 let inner = pill_rect.shrink(8.0);
 
-                // Start button (left)
-                let start_resp = self
-                    .start_button
-                    .show(ui, inner.left_center(), t);
+                // 开始按钮（左）
+                let start_resp = self.start_button.show(ui, inner.left_center(), t);
                 if start_resp.clicked() {
                     self.start_open = !self.start_open;
                 }
 
-                // Pinned icon row (centred)
-                let icons: &[&str] = &["⊞", "🗂", "🌐", "✉"];
+                // 居中钉住图标行
+                let icons: &[&str] = &["🗂", "🌐", "✉", "🎵"];
                 let icon_size = 32.0_f32;
                 let gap = 4.0_f32;
                 let total_w = icons.len() as f32 * (icon_size + gap) - gap;
@@ -98,12 +113,15 @@ impl eframe::App for Taskbar {
                     ix += icon_size + gap;
                 }
 
-                // Right side: tray then clock
+                // 右侧：托盘 + 时钟
                 let tray_w = self.tray.show(ui, inner.right_center(), t);
-                self.clock
-                    .show(ui, egui::pos2(inner.right() - tray_w - 8.0, inner.center().y), t);
+                self.clock.show(
+                    ui,
+                    egui::pos2(inner.right() - tray_w - 8.0, inner.center().y),
+                    t,
+                );
 
-                // Start menu
+                // 开始菜单弹出层
                 if self.start_open {
                     show_start_menu(ui, pill_rect, t);
                 }
@@ -131,4 +149,3 @@ fn show_start_menu(ui: &mut egui::Ui, taskbar: egui::Rect, t: &Theme) {
         t.icon_fg,
     );
 }
-
